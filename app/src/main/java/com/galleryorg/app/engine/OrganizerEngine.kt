@@ -47,6 +47,13 @@ class OrganizerEngine(
         try {
             emit(OrganizerProgress.Scanning(0))
 
+            repository.verifyOutputDirectoryWritable(outputTreeUri).onFailure { err ->
+                val msg = err.message ?: "Output directory is not writable."
+                appendLog("ERROR: $msg")
+                emit(OrganizerProgress.Error(msg, runLogs.toList()))
+                return@flow
+            }
+
             val photos = repository.listImageFiles(inputTreeUri)
             if (photos.isEmpty()) {
                 emit(OrganizerProgress.Error("No images found in the selected input directory."))

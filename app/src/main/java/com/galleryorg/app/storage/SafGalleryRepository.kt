@@ -61,6 +61,31 @@ class SafGalleryRepository(private val context: Context) {
             .toList()
     }
 
+    fun verifyOutputDirectoryWritable(outputTreeUri: Uri): Result<Unit> {
+        val outputRoot = DocumentFile.fromTreeUri(context, outputTreeUri)
+            ?: return Result.failure(IllegalStateException("Cannot open output directory"))
+        if (!outputRoot.exists() || !outputRoot.isDirectory) {
+            return Result.failure(IllegalStateException("Output directory does not exist or is not a folder"))
+        }
+
+        val probeName = "galleryorg_write_probe_${System.currentTimeMillis()}.jpg"
+        val probeFile = createFileWithFallbacks(outputRoot, "image/jpeg", probeName).getOrElse { err ->
+            val msg = err.message.orEmpty()
+            val treeId = runCatching { DocumentsContract.getTreeDocumentId(outputTreeUri) }.getOrNull().orEmpty()
+            val isExternalSd = treeId.isNotBlank() && !treeId.startsWith("primary:")
+            val hint = if (msg.contains("Operation not permitted", ignoreCase = true) && isExternalSd) {
+                "Android blocked creating files on this SD card (volume '$treeId' is not attached in MediaProvider: Operation not permitted). " +
+                    "Choose an Output Directory on Internal Storage (e.g. Pictures or Documents), or unmount/remount the SD card in Android Settings."
+            } else {
+                "Output directory is not writable: $msg"
+            }
+            return Result.failure(IllegalStateException(hint))
+        }
+
+        runCatching { probeFile.delete() }
+        return Result.success(Unit)
+    }
+
     fun copyPhotoToCategory(
         outputTreeUri: Uri,
         categoryName: String,

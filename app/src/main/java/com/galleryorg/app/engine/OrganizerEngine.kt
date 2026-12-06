@@ -25,7 +25,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 
@@ -44,7 +44,7 @@ class OrganizerEngine(
         mode: CategorizationMode,
         userCriteria: String,
         batchSize: Int = 10
-    ): Flow<OrganizerProgress> = flow {
+    ): Flow<OrganizerProgress> = channelFlow {
         val runLogs = ArrayDeque<String>()
         fun appendLog(entry: String) {
             if (runLogs.size >= 120) {
@@ -54,23 +54,23 @@ class OrganizerEngine(
         }
 
         try {
-            emit(OrganizerProgress.Scanning(0))
+            send(OrganizerProgress.Scanning(0))
 
             repository.verifyOutputDirectoryWritable(outputTreeUri).onFailure { err ->
                 val msg = err.message ?: "Output directory is not writable."
                 appendLog("ERROR: $msg")
-                emit(OrganizerProgress.Error(msg, runLogs.toList()))
-                return@flow
+                send(OrganizerProgress.Error(msg, runLogs.toList()))
+                return@channelFlow
             }
 
             val photos = repository.listImageFiles(inputTreeUri)
             if (photos.isEmpty()) {
-                emit(OrganizerProgress.Error("No images found in the selected input directory."))
-                return@flow
+                send(OrganizerProgress.Error("No images found in the selected input directory."))
+                return@channelFlow
             }
 
             appendLog("Found ${photos.size} image(s) in input folder.")
-            emit(OrganizerProgress.Scanning(photos.size))
+            send(OrganizerProgress.Scanning(photos.size))
 
             val effectiveBatchSize = batchSize.coerceIn(1, 12)
             val batches = photos.chunked(effectiveBatchSize)
@@ -104,7 +104,7 @@ class OrganizerEngine(
                     val currentBatchNumber = batchIndex + 1
 
                     appendLog("Batch $currentBatchNumber/$totalBatches: encoding ${batch.size} image(s)...")
-                    emit(
+                    send(
                         OrganizerProgress.Processing(
                             processedCount = analyzedCount,
                             totalCount = photos.size,
@@ -148,7 +148,7 @@ class OrganizerEngine(
                     }
 
                     if (encodedImages.isNotEmpty()) {
-                        emit(
+                        send(
                             OrganizerProgress.Processing(
                                 processedCount = analyzedCount,
                                 totalCount = photos.size,
@@ -171,7 +171,7 @@ class OrganizerEngine(
                             images = encodedImages,
                             onStatusUpdate = { statusMsg ->
                                 appendLog(statusMsg)
-                                emit(
+                                send(
                                     OrganizerProgress.Processing(
                                         processedCount = analyzedCount,
                                         totalCount = photos.size,
@@ -207,7 +207,7 @@ class OrganizerEngine(
                 }
 
                 val categoryMapping: Map<String, String> = if (totalBatches > 1 && categorySamples.size > 1) {
-                    emit(
+                    send(
                         OrganizerProgress.Processing(
                             processedCount = analyzedCount,
                             totalCount = photos.size,
@@ -283,7 +283,7 @@ class OrganizerEngine(
                     copiedDone++
                     processedCount++
 
-                    emit(
+                    send(
                         OrganizerProgress.Processing(
                             processedCount = processedCount,
                             totalCount = photos.size,
@@ -303,7 +303,7 @@ class OrganizerEngine(
                     val currentBatchNumber = batchIndex + 1
 
                     appendLog("Batch $currentBatchNumber/$totalBatches: encoding ${batch.size} image(s)...")
-                    emit(
+                    send(
                         OrganizerProgress.Processing(
                             processedCount = processedCount,
                             totalCount = photos.size,
@@ -345,7 +345,7 @@ class OrganizerEngine(
                     }
 
                     if (encodedImages.isNotEmpty()) {
-                        emit(
+                        send(
                             OrganizerProgress.Processing(
                                 processedCount = processedCount,
                                 totalCount = photos.size,
@@ -367,7 +367,7 @@ class OrganizerEngine(
                             images = encodedImages,
                             onStatusUpdate = { statusMsg ->
                                 appendLog(statusMsg)
-                                emit(
+                                send(
                                     OrganizerProgress.Processing(
                                         processedCount = processedCount,
                                         totalCount = photos.size,
@@ -433,7 +433,7 @@ class OrganizerEngine(
                             }
                             processedCount++
 
-                            emit(
+                            send(
                                 OrganizerProgress.Processing(
                                     processedCount = processedCount,
                                     totalCount = photos.size,
@@ -451,7 +451,7 @@ class OrganizerEngine(
                 }
             }
 
-            emit(
+            send(
                 OrganizerProgress.ReadyForReview(
                     RunSummary(
                         totalProcessed = processedCount,
@@ -472,7 +472,7 @@ class OrganizerEngine(
         } catch (e: Exception) {
             val msg = e.message ?: "Unexpected error"
             appendLog("ERROR: $msg")
-            emit(OrganizerProgress.Error(msg, runLogs.toList()))
+            send(OrganizerProgress.Error(msg, runLogs.toList()))
         }
     }.flowOn(Dispatchers.IO)
 
@@ -481,7 +481,7 @@ class OrganizerEngine(
         outputTreeUri: Uri,
         mode: CategorizationMode,
         userCriteria: String
-    ): Flow<OrganizerProgress> = flow {
+    ): Flow<OrganizerProgress> = channelFlow {
         val modelMgr = localModelManager
             ?: throw IllegalStateException("LocalModelManager is required for Fast Local Mode")
         val runLogs = ArrayDeque<String>()
@@ -493,20 +493,20 @@ class OrganizerEngine(
         }
 
         try {
-            emit(OrganizerProgress.Scanning(0))
+            send(OrganizerProgress.Scanning(0))
 
             repository.verifyOutputDirectoryWritable(outputTreeUri).onFailure { err ->
                 val msg = err.message ?: "Output directory is not writable."
                 appendLog("ERROR: $msg")
-                emit(OrganizerProgress.Error(msg, runLogs.toList()))
-                return@flow
+                send(OrganizerProgress.Error(msg, runLogs.toList()))
+                return@channelFlow
             }
 
             val customConcepts: List<CategoryConcept> = if (mode == CategorizationMode.CUSTOM) {
                 val parsed = LocalCategorizationPlanner.parseCustomCriteria(userCriteria)
                 if (parsed.isEmpty()) {
-                    emit(OrganizerProgress.Error("Could not extract any categories from your custom rules."))
-                    return@flow
+                    send(OrganizerProgress.Error("Could not extract any categories from your custom rules."))
+                    return@channelFlow
                 }
                 parsed
             } else {
@@ -515,18 +515,18 @@ class OrganizerEngine(
 
             val photos = repository.listImageFiles(inputTreeUri)
             if (photos.isEmpty()) {
-                emit(OrganizerProgress.Error("No images found in the selected input directory."))
-                return@flow
+                send(OrganizerProgress.Error("No images found in the selected input directory."))
+                return@channelFlow
             }
 
             appendLog("Found ${photos.size} image(s). Preparing local MobileCLIP2-S0...")
-            emit(OrganizerProgress.Scanning(photos.size))
+            send(OrganizerProgress.Scanning(photos.size))
 
             val modelFiles = modelMgr.ensureModelsDownloaded { dl ->
                 val pct = if (dl.totalBytes > 0L) ((dl.downloadedBytes * 100L) / dl.totalBytes).toInt().coerceIn(0, 100) else 0
                 val mbDone = dl.downloadedBytes / (1024.0 * 1024.0)
                 val mbTotal = dl.totalBytes / (1024.0 * 1024.0)
-                emit(
+                send(
                     OrganizerProgress.Processing(
                         processedCount = 0,
                         totalCount = photos.size,
@@ -542,12 +542,12 @@ class OrganizerEngine(
             }.getOrElse { err ->
                 val msg = "Model download failed: ${err.message ?: "Network error"}"
                 appendLog("ERROR: $msg")
-                emit(OrganizerProgress.Error(msg, runLogs.toList()))
-                return@flow
+                send(OrganizerProgress.Error(msg, runLogs.toList()))
+                return@channelFlow
             }
 
             appendLog("MobileCLIP2-S0 ready. Encoding category prompts...")
-            emit(
+            send(
                 OrganizerProgress.Processing(
                     processedCount = 0,
                     totalCount = photos.size,
@@ -705,7 +705,7 @@ class OrganizerEngine(
                                 }
                                 processedCount++
 
-                                emit(
+                                send(
                                     OrganizerProgress.Processing(
                                         processedCount = processedCount,
                                         totalCount = photos.size,
@@ -726,7 +726,7 @@ class OrganizerEngine(
                 appendLog("Completed ${photos.size} photos locally in %.2fs.".format(elapsedSec))
             }
 
-            emit(
+            send(
                 OrganizerProgress.ReadyForReview(
                     RunSummary(
                         totalProcessed = processedCount,
@@ -747,7 +747,7 @@ class OrganizerEngine(
         } catch (e: Exception) {
             val msg = e.message ?: "Unexpected error"
             appendLog("ERROR: $msg")
-            emit(OrganizerProgress.Error(msg, runLogs.toList()))
+            send(OrganizerProgress.Error(msg, runLogs.toList()))
         }
     }.flowOn(Dispatchers.IO)
 

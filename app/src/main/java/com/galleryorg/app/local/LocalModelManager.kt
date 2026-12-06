@@ -6,6 +6,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -77,7 +78,7 @@ class LocalModelManager(private val context: Context) {
     suspend fun ensureModelsDownloaded(
         onProgress: suspend (ModelDownloadProgress) -> Unit
     ): Result<LocalModelFiles> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             if (!modelDir.exists() && !modelDir.mkdirs()) {
                 throw IOException("Failed to create model directory: ${modelDir.absolutePath}")
             }
@@ -108,11 +109,17 @@ class LocalModelManager(private val context: Context) {
                 }
             }
 
-            LocalModelFiles(
-                visionModelFile = File(modelDir, VISION_MODEL_FILE),
-                textModelFile = File(modelDir, TEXT_MODEL_FILE),
-                tokenizerFile = File(modelDir, TOKENIZER_FILE)
+            Result.success(
+                LocalModelFiles(
+                    visionModelFile = File(modelDir, VISION_MODEL_FILE),
+                    textModelFile = File(modelDir, TEXT_MODEL_FILE),
+                    tokenizerFile = File(modelDir, TOKENIZER_FILE)
+                )
             )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 

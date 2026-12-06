@@ -27,12 +27,24 @@ data class EncodedImage(
 @Serializable
 data class CategorizationItem(
     val index: Int,
-    val category: String
+    val category: String,
+    val summary: String = ""
 )
 
 @Serializable
 data class CategorizationBatchResponse(
     val results: List<CategorizationItem> = emptyList()
+)
+
+@Serializable
+data class CategoryConsolidationRule(
+    val from: String,
+    val to: String
+)
+
+@Serializable
+data class CategoryConsolidationResponse(
+    val mappings: List<CategoryConsolidationRule> = emptyList()
 )
 
 data class OrganizedFileRecord(
@@ -68,10 +80,12 @@ sealed class OrganizerProgress {
         val activeModel: String,
         val statusMessage: String,
         val categoryCounts: Map<String, Int>,
-        val logs: List<String> = emptyList()
+        val logs: List<String> = emptyList(),
+        val percentOverride: Int? = null
     ) : OrganizerProgress() {
         val percent: Int
-            get() = if (totalCount <= 0) 0 else ((processedCount * 100) / totalCount).coerceIn(0, 100)
+            get() = percentOverride?.coerceIn(0, 100)
+                ?: if (totalCount <= 0) 0 else ((processedCount * 100) / totalCount).coerceIn(0, 100)
     }
 
     data class ReadyForReview(val summary: RunSummary) : OrganizerProgress()

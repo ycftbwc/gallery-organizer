@@ -1,11 +1,17 @@
 package com.galleryorg.app.storage
 
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 
 data class GalleryPhoto(
@@ -61,21 +67,69 @@ class SafGalleryRepository(private val context: Context) {
             .toList()
     }
 
+    fun hasAllFilesAccess(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+    }
+
+    fun resolveDirectoryFile(treeUri: Uri): File? {
+        if (treeUri.authority != "com.android.externalstorage.documents") return null
+        val treeId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return null
+        val colonIdx = treeId.indexOf(':')
+        if (colonIdx <= 0) return null
+        val volumeId = treeId.substring(0, colonIdx)
+        val relPath = treeId.substring(colonIdx + 1).trimStart('/')
+
+        val volumeRoot: File? = if (volumeId.equals("primary", ignoreCase = true)) {
+            Environment.getExternalStorageDirectory()
+        } else {
+            val storageRoot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+                sm?.storageVolumes?.firstOrNull { vol ->
+                    vol.uuid.equals(volumeId, ignoreCase = true) ||
+                        vol.directory?.name.equals(volumeId, ignoreCase = true)
+                }?.directory
+            } else {
+                null
+            }
+            storageRoot ?: File("/storage/$volumeId").takeIf { it.exists() }
+        }
+
+        return volumeRoot?.let { root ->
+            if (relPath.isEmpty()) root else File(root, relPath)
+        }
+    }
+
     fun verifyOutputDirectoryWritable(outputTreeUri: Uri): Result<Unit> {
+        val probeName = "galleryorg_write_probe_${System.currentTimeMillis()}.jpg"
+
+        if (hasAllFilesAccess()) {
+            val directDir = resolveDirectoryFile(outputTreeUri)
+            if (directDir != null && directDir.exists() && directDir.isDirectory) {
+                val probe = File(directDir, probeName)
+                val directOk = runCatching {
+                    probe.createNewFile().also { created ->
+                        if (created) probe.delete()
+                    }
+                }.getOrDefault(false)
+                if (directOk) {
+                    return Result.success(Unit)
+                }
+            }
+        }
+
         val outputRoot = DocumentFile.fromTreeUri(context, outputTreeUri)
             ?: return Result.failure(IllegalStateException("Cannot open output directory"))
         if (!outputRoot.exists() || !outputRoot.isDirectory) {
             return Result.failure(IllegalStateException("Output directory does not exist or is not a folder"))
         }
 
-        val probeName = "galleryorg_write_probe_${System.currentTimeMillis()}.jpg"
         val probeFile = createFileWithFallbacks(outputRoot, "image/jpeg", probeName).getOrElse { err ->
             val msg = err.message.orEmpty()
             val treeId = runCatching { DocumentsContract.getTreeDocumentId(outputTreeUri) }.getOrNull().orEmpty()
             val isExternalSd = treeId.isNotBlank() && !treeId.startsWith("primary:")
             val hint = if (msg.contains("Operation not permitted", ignoreCase = true) && isExternalSd) {
-                "Android blocked creating files on this SD card (volume '$treeId' is not attached in MediaProvider: Operation not permitted). " +
-                    "Choose an Output Directory on Internal Storage (e.g. Pictures or Documents), or unmount/remount the SD card in Android Settings."
+                "Android blocked creating files on this SD card (volume '$treeId': Operation not permitted). " +
+                    "Try granting 'All Files Access' on the home screen, choosing an Output Directory on Internal Storage (e.g. Pictures or Documents), or remounting the SD card."
             } else {
                 "Output directory is not writable: $msg"
             }
@@ -92,6 +146,16 @@ class SafGalleryRepository(private val context: Context) {
         photo: GalleryPhoto,
         dirCache: MutableMap<String, Pair<DocumentFile, Boolean>>? = null
     ): Result<CopyResult> {
+        if (hasAllFilesAccess()) {
+            val directRoot = resolveDirectoryFile(outputTreeUri)
+            if (directRoot != null && directRoot.exists() && directRoot.isDirectory) {
+                val directResult = copyPhotoDirectFile(directRoot, categoryName, photo)
+                if (directResult.isSuccess) {
+                    return directResult
+                }
+            }
+        }
+
         val outputRoot = DocumentFile.fromTreeUri(context, outputTreeUri)
             ?: return Result.failure(IllegalStateException("Cannot open output directory"))
         if (!outputRoot.exists() || !outputRoot.isDirectory) {
@@ -164,7 +228,12 @@ class SafGalleryRepository(private val context: Context) {
 
     fun fileExists(uri: Uri): Boolean {
         return try {
-            DocumentFile.fromSingleUri(context, uri)?.exists() == true
+            if (uri.scheme == "file") {
+                val path = uri.path ?: return false
+                File(path).exists()
+            } else {
+                DocumentFile.fromSingleUri(context, uri)?.exists() == true
+            }
         } catch (_: Exception) {
             false
         }
@@ -172,7 +241,12 @@ class SafGalleryRepository(private val context: Context) {
 
     fun deleteFile(uri: Uri): Boolean {
         return try {
-            DocumentFile.fromSingleUri(context, uri)?.delete() == true
+            if (uri.scheme == "file") {
+                val path = uri.path ?: return false
+                File(path).delete()
+            } else {
+                DocumentFile.fromSingleUri(context, uri)?.delete() == true
+            }
         } catch (_: Exception) {
             false
         }
@@ -180,6 +254,12 @@ class SafGalleryRepository(private val context: Context) {
 
     fun deleteEmptyDirectoryIfPossible(outputTreeUri: Uri, categoryName: String): Boolean {
         return try {
+            if (hasAllFilesAccess()) {
+                val directDir = resolveDirectoryFile(outputTreeUri)?.let { File(it, categoryName) }
+                if (directDir != null && directDir.exists() && directDir.isDirectory && directDir.list()?.isEmpty() == true) {
+                    if (directDir.delete()) return true
+                }
+            }
             val outputRoot = DocumentFile.fromTreeUri(context, outputTreeUri) ?: return false
             val dir = outputRoot.findFile(categoryName) ?: return false
             if (dir.exists() && dir.isDirectory && dir.listFiles().isEmpty()) {
@@ -189,6 +269,67 @@ class SafGalleryRepository(private val context: Context) {
             }
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun copyPhotoDirectFile(
+        outputRootDir: File,
+        categoryName: String,
+        photo: GalleryPhoto
+    ): Result<CopyResult> {
+        return try {
+            val targetDir = File(outputRootDir, categoryName)
+            val createdFolder = !targetDir.exists()
+            if (createdFolder && !targetDir.mkdirs() && !targetDir.isDirectory) {
+                return Result.failure(IllegalStateException("mkdirs failed for ${targetDir.absolutePath}"))
+            }
+
+            val finalFileName = resolveUniqueDirectFileName(targetDir, photo.displayName)
+            val targetFile = File(targetDir, finalFileName)
+            val input = context.contentResolver.openInputStream(photo.uri)
+                ?: return Result.failure(IllegalStateException("Cannot read source photo '${photo.displayName}'"))
+
+            input.use { inStream ->
+                FileOutputStream(targetFile).use { outStream ->
+                    val buffer = ByteArray(COPY_BUFFER_SIZE)
+                    while (true) {
+                        val read = inStream.read(buffer)
+                        if (read == -1) break
+                        outStream.write(buffer, 0, read)
+                    }
+                    outStream.flush()
+                }
+            }
+
+            runCatching {
+                MediaScannerConnection.scanFile(context, arrayOf(targetFile.absolutePath), null, null)
+            }
+
+            Result.success(
+                CopyResult(
+                    targetUri = Uri.fromFile(targetFile),
+                    finalFileName = targetFile.name,
+                    createdFolderUri = if (createdFolder) Uri.fromFile(targetDir) else null
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun resolveUniqueDirectFileName(targetDir: File, originalName: String): String {
+        val existingNames = targetDir.list()?.toHashSet().orEmpty()
+        if (originalName !in existingNames) return originalName
+
+        val dotIndex = originalName.lastIndexOf('.')
+        val baseName = if (dotIndex > 0) originalName.substring(0, dotIndex) else originalName
+        val extension = if (dotIndex > 0) originalName.substring(dotIndex) else ""
+
+        var counter = 1
+        while (true) {
+            val candidate = "$baseName ($counter)$extension"
+            if (candidate !in existingNames) return candidate
+            counter++
         }
     }
 

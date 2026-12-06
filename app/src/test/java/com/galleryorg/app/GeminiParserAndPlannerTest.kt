@@ -22,6 +22,36 @@ class GeminiParserAndPlannerTest {
         )
         assertTrue(prompt.contains("Nature"))
         assertTrue(prompt.contains("Receipts"))
+        assertTrue(prompt.contains("THESE pictures"))
+    }
+
+    @Test
+    fun parseConsolidationResponse_mergesAndSanitizesCategories() {
+        val responseBody = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      {
+                        "text": "{\"mappings\":[{\"from\":\"Cat\",\"to\":\"Cats\"},{\"from\":\"Kittens\",\"to\":\"Cats\"},{\"from\":\"ConcertNight\",\"to\":\"../Live/Music\"}]}"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val mapping = GeminiPromptBuilder.parseConsolidationResponse(
+            rawResponseBody = responseBody,
+            originalCategories = setOf("Cat", "Kittens", "ConcertNight", "Receipts")
+        )
+
+        assertEquals("Cats", mapping["Cat"])
+        assertEquals("Cats", mapping["Kittens"])
+        assertEquals("LiveMusic", mapping["ConcertNight"])
+        assertEquals("Receipts", mapping["Receipts"])
     }
 
     @Test

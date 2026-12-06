@@ -31,6 +31,7 @@ data class OrganizerUiState(
     val mode: CategorizationMode = CategorizationMode.AUTO,
     val userCriteria: String = "",
     val batchSize: Int = 10,
+    val hasAllFilesAccess: Boolean = false,
     val progress: OrganizerProgress = OrganizerProgress.Idle
 )
 
@@ -69,8 +70,13 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
             inputDirLabel = inputLabel,
             outputTreeUri = savedOutputUri,
             outputDirLabel = outputLabel,
-            batchSize = savedBatchSize
+            batchSize = savedBatchSize,
+            hasAllFilesAccess = repository.hasAllFilesAccess()
         )
+    }
+
+    fun refreshStoragePermission() {
+        _uiState.update { it.copy(hasAllFilesAccess = repository.hasAllFilesAccess()) }
     }
 
     fun updateApiKey(apiKey: String) {

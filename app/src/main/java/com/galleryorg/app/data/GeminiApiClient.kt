@@ -71,10 +71,13 @@ object GeminiPromptBuilder {
 
         return when (mode) {
             CategorizationMode.AUTO -> buildString {
-                appendLine("You are an image organizer. Classify each of the $batchCount images into a clean, consistent short folder name (1-2 words, e.g., Sky, Food, Pets, Documents, Portraits, Nature, Screenshots).")
+                appendLine("You are an intelligent photo gallery organizer. Analyze the actual visual content, subjects, and themes of these $batchCount pictures.")
+                appendLine("Choose natural, descriptive 1-3 word folder names derived directly from what is in THESE pictures (do not force photos into generic preset buckets).")
+                appendLine("Group visually or thematically related photos under the same clean folder name so the user gets well-organized, meaningful folders.")
                 if (existingList.isNotEmpty()) {
-                    appendLine("Reuse existing category names when appropriate: ${existingList.joinToString(", ")}.")
+                    appendLine("Folders discovered in earlier batches: ${existingList.joinToString(", ")}. Reuse an existing folder when a photo genuinely fits that theme; otherwise create a better fitting folder name.")
                 }
+                appendLine("For each image, also include a concise 2-5 word 'summary' describing what is in the picture.")
                 appendLine("Return JSON matching the schema with an entry for every image index.")
             }
 
@@ -123,6 +126,9 @@ object GeminiPromptBuilder {
                             put("category", buildJsonObject {
                                 put("type", "STRING")
                             })
+                            put("summary", buildJsonObject {
+                                put("type", "STRING")
+                            })
                         })
                         put("required", JsonArray(listOf(JsonPrimitive("index"), JsonPrimitive("category"))))
                     })
@@ -153,13 +159,22 @@ object GeminiPromptBuilder {
         expectedIndices: List<Int>,
         mode: CategorizationMode
     ): Map<Int, String> {
+        return parseCategorizationDetails(rawResponseBody, expectedIndices, mode)
+            .mapValues { it.value.category }
+    }
+
+    fun parseCategorizationDetails(
+        rawResponseBody: String,
+        expectedIndices: List<Int>,
+        mode: CategorizationMode
+    ): Map<Int, CategorizationItem> {
         val fallbackCategory = if (mode == CategorizationMode.CUSTOM) {
             CategorySanitizer.OTHER_CATEGORY
         } else {
             CategorySanitizer.UNCATEGORIZED_CATEGORY
         }
 
-        val result = linkedMapOf<Int, String>()
+        val result = linkedMapOf<Int, CategorizationItem>()
 
         try {
             val root = lenientJson.parseToJsonElement(rawResponseBody).jsonObject
@@ -173,9 +188,14 @@ object GeminiPromptBuilder {
                 val cleanedJson = stripMarkdownFences(rawText)
                 val decoded = lenientJson.decodeFromString<CategorizationBatchResponse>(cleanedJson)
                 for (item in decoded.results) {
-                    result[item.index] = CategorySanitizer.sanitizeFolderName(
+                    val sanitized = CategorySanitizer.sanitizeFolderName(
                         raw = item.category,
                         fallback = fallbackCategory
+                    )
+                    result[item.index] = CategorizationItem(
+                        index = item.index,
+                        category = sanitized,
+                        summary = item.summary.trim().take(80)
                     )
                 }
             }
@@ -185,11 +205,101 @@ object GeminiPromptBuilder {
 
         for (index in expectedIndices) {
             if (!result.containsKey(index)) {
-                result[index] = fallbackCategory
+                result[index] = CategorizationItem(
+                    index = index,
+                    category = fallbackCategory,
+                    summary = ""
+                )
             }
         }
 
         return result
+    }
+
+    fun buildConsolidationRequestJson(categorySamples: Map<String, List<String>>): String {
+        val prompt = buildString {
+            appendLine("You just classified a user's photo gallery in batches. Below are the initial folder names, photo counts, and sample image descriptions:")
+            for ((cat, samples) in categorySamples) {
+                val preview = samples.filter { it.isNotBlank() }.take(5).joinToString("; ")
+                appendLine("- \"$cat\" (${samples.size} photos)${if (preview.isNotEmpty()) ": $preview" else ""}")
+            }
+            appendLine()
+            appendLine("Unify and refine these folder names based on the user's actual photo collection:")
+            appendLine("1. Merge plural/singular variants or near-synonyms (e.g., 'Cat' and 'Kittens' -> 'Cats').")
+            appendLine("2. Fold tiny 1-photo outlier folders into a better matching broader theme from the collection if appropriate, while keeping genuinely distinct topics separate.")
+            appendLine("3. Keep folder names concise (1-3 words, filesystem-safe).")
+            appendLine("Return JSON mapping EVERY initial folder name ('from') to its final folder name ('to').")
+        }
+
+        val responseSchema = buildJsonObject {
+            put("type", "OBJECT")
+            put("properties", buildJsonObject {
+                put("mappings", buildJsonObject {
+                    put("type", "ARRAY")
+                    put("items", buildJsonObject {
+                        put("type", "OBJECT")
+                        put("properties", buildJsonObject {
+                            put("from", buildJsonObject { put("type", "STRING") })
+                            put("to", buildJsonObject { put("type", "STRING") })
+                        })
+                        put("required", JsonArray(listOf(JsonPrimitive("from"), JsonPrimitive("to"))))
+                    })
+                })
+            })
+            put("required", JsonArray(listOf(JsonPrimitive("mappings"))))
+        }
+
+        val root = buildJsonObject {
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", prompt) })
+                    })
+                })
+            })
+            put("generationConfig", buildJsonObject {
+                put("temperature", 0.1)
+                put("responseMimeType", "application/json")
+                put("responseSchema", responseSchema)
+            })
+        }
+        return root.toString()
+    }
+
+    fun parseConsolidationResponse(
+        rawResponseBody: String,
+        originalCategories: Set<String>
+    ): Map<String, String> {
+        val mapping = linkedMapOf<String, String>()
+        originalCategories.forEach { mapping[it] = it }
+
+        try {
+            val root = lenientJson.parseToJsonElement(rawResponseBody).jsonObject
+            val rawText = root["candidates"]?.jsonArray
+                ?.firstOrNull()?.jsonObject
+                ?.get("content")?.jsonObject
+                ?.get("parts")?.jsonArray
+                ?.firstOrNull()?.jsonObject
+                ?.get("text")?.jsonPrimitive?.contentOrNull
+
+            if (!rawText.isNullOrBlank()) {
+                val cleanedJson = stripMarkdownFences(rawText)
+                val decoded = lenientJson.decodeFromString<CategoryConsolidationResponse>(cleanedJson)
+                for (rule in decoded.mappings) {
+                    if (rule.from in originalCategories) {
+                        mapping[rule.from] = CategorySanitizer.sanitizeFolderName(
+                            raw = rule.to,
+                            fallback = rule.from
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Keep identity mapping on malformed response
+        }
+
+        return mapping
     }
 
     private fun stripMarkdownFences(text: String): String {
@@ -215,7 +325,8 @@ class GeminiApiException(
 
 data class BatchClassificationResult(
     val categoriesByIndex: Map<Int, String>,
-    val modelUsed: String
+    val modelUsed: String,
+    val summariesByIndex: Map<Int, String> = emptyMap()
 )
 
 class GeminiApiClient(
@@ -254,14 +365,15 @@ class GeminiApiClient(
                 rateLimiter.acquire()
                 try {
                     val responseBody = executeRequest(apiKey, model, requestJson)
-                    val parsed = GeminiPromptBuilder.parseCategorizationResponse(
+                    val parsedDetails = GeminiPromptBuilder.parseCategorizationDetails(
                         rawResponseBody = responseBody,
                         expectedIndices = expectedIndices,
                         mode = mode
                     )
                     return BatchClassificationResult(
-                        categoriesByIndex = parsed,
-                        modelUsed = model
+                        categoriesByIndex = parsedDetails.mapValues { it.value.category },
+                        modelUsed = model,
+                        summariesByIndex = parsedDetails.mapValues { it.value.summary }
                     )
                 } catch (e: GeminiApiException) {
                     lastException = e
@@ -297,6 +409,35 @@ class GeminiApiClient(
         }
 
         throw lastException ?: GeminiApiException(500, "All Gemini models failed for batch")
+    }
+
+    suspend fun consolidateAutoCategories(
+        apiKey: String,
+        preferredModel: String,
+        categorySamples: Map<String, List<String>>,
+        onStatusUpdate: suspend (String) -> Unit = {}
+    ): Map<String, String> {
+        if (categorySamples.size <= 1) {
+            return categorySamples.keys.associateWith { it }
+        }
+        val requestJson = GeminiPromptBuilder.buildConsolidationRequestJson(categorySamples)
+        val modelsToTry = listOf(preferredModel) + GeminiModels.FALLBACK_CHAIN.filter { it != preferredModel }
+
+        for (model in modelsToTry) {
+            onStatusUpdate("Refining auto-categories across gallery with $model...")
+            try {
+                rateLimiter.acquire()
+                val responseBody = executeRequest(apiKey, model, requestJson)
+                return GeminiPromptBuilder.parseConsolidationResponse(responseBody, categorySamples.keys)
+            } catch (e: GeminiApiException) {
+                if (e.statusCode == 401 || e.statusCode == 403) throw e
+                if (e.statusCode == 429 || e.statusCode == 503) {
+                    val backoffMs = rateLimiter.computeBackoffMs(0, e.retryAfterSeconds)
+                    kotlinx.coroutines.delay(backoffMs)
+                }
+            }
+        }
+        return categorySamples.keys.associateWith { it }
     }
 
     private suspend fun executeRequest(

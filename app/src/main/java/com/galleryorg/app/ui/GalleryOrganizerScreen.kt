@@ -1,7 +1,15 @@
 package com.galleryorg.app.ui
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -55,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,6 +87,20 @@ fun GalleryOrganizerScreen(
     onExitApp: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshStoragePermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val inputDirLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -153,6 +176,22 @@ fun GalleryOrganizerScreen(
                         dirLabel = uiState.outputDirLabel,
                         onPickDirectory = { outputDirLauncher.launch(null) }
                     )
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        StorageAccessCard(
+                            hasAllFilesAccess = uiState.hasAllFilesAccess,
+                            onRequestAllFilesAccess = {
+                                val pkgUri = Uri.parse("package:${context.packageName}")
+                                val appIntent = Intent(
+                                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                    pkgUri
+                                )
+                                val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                                runCatching { context.startActivity(appIntent) }
+                                    .onFailure { runCatching { context.startActivity(fallbackIntent) } }
+                            }
+                        )
+                    }
 
                     CategorizationModeCard(
                         mode = uiState.mode,
@@ -375,6 +414,47 @@ private fun DirectoryPickerCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Choose")
+            }
+        }
+    }
+}
+
+@Composable
+private fun StorageAccessCard(
+    hasAllFilesAccess: Boolean,
+    onRequestAllFilesAccess: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "All Files Access (Optional)",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = if (hasAllFilesAccess) {
+                        "Granted — direct file I/O enabled (can help on SD cards)."
+                    } else {
+                        "Not granted — enable if your SD card blocks SAF writes."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (hasAllFilesAccess) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            OutlinedButton(onClick = onRequestAllFilesAccess) {
+                Text(if (hasAllFilesAccess) "Settings" else "Grant")
             }
         }
     }

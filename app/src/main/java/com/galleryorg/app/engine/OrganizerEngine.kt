@@ -36,6 +36,14 @@ class OrganizerEngine(
         userCriteria: String,
         batchSize: Int = 10
     ): Flow<OrganizerProgress> = flow {
+        val runLogs = ArrayDeque<String>()
+        fun appendLog(entry: String) {
+            if (runLogs.size >= 120) {
+                runLogs.removeFirst()
+            }
+            runLogs.addLast(entry)
+        }
+
         try {
             emit(OrganizerProgress.Scanning(0))
 
@@ -45,6 +53,7 @@ class OrganizerEngine(
                 return@flow
             }
 
+            appendLog("Found ${photos.size} image(s) in input folder.")
             emit(OrganizerProgress.Scanning(photos.size))
 
             val effectiveBatchSize = batchSize.coerceIn(1, 12)
@@ -67,6 +76,7 @@ class OrganizerEngine(
                 currentCoroutineContext().ensureActive()
                 val currentBatchNumber = batchIndex + 1
 
+                appendLog("Batch $currentBatchNumber/$totalBatches: encoding ${batch.size} image(s)...")
                 emit(
                     OrganizerProgress.Processing(
                         processedCount = processedCount,
@@ -75,7 +85,8 @@ class OrganizerEngine(
                         totalBatches = totalBatches,
                         activeModel = activeModel,
                         statusMessage = "Encoding batch $currentBatchNumber of $totalBatches...",
-                        categoryCounts = categoryCounts.toMap()
+                        categoryCounts = categoryCounts.toMap(),
+                        logs = runLogs.toList()
                     )
                 )
 
@@ -99,8 +110,9 @@ class OrganizerEngine(
                     } else {
                         failed++
                         processedCount++
-                        if (failureSamples.size < 3) {
-                            val err = encodeResult.exceptionOrNull()?.message ?: "Image decode failed"
+                        val err = encodeResult.exceptionOrNull()?.message ?: "Image decode failed"
+                        appendLog("ERROR: ${photo.displayName}: $err")
+                        if (failureSamples.size < 5) {
                             failureSamples.add("${photo.displayName}: $err")
                         }
                     }
@@ -115,7 +127,8 @@ class OrganizerEngine(
                             totalBatches = totalBatches,
                             activeModel = activeModel,
                             statusMessage = "Classifying batch $currentBatchNumber of $totalBatches with Gemini...",
-                            categoryCounts = categoryCounts.toMap()
+                            categoryCounts = categoryCounts.toMap(),
+                            logs = runLogs.toList()
                         )
                     )
 
@@ -127,6 +140,7 @@ class OrganizerEngine(
                         existingCategories = discoveredCategories.toSet(),
                         images = encodedImages,
                         onStatusUpdate = { statusMsg ->
+                            appendLog(statusMsg)
                             emit(
                                 OrganizerProgress.Processing(
                                     processedCount = processedCount,
@@ -135,13 +149,16 @@ class OrganizerEngine(
                                     totalBatches = totalBatches,
                                     activeModel = activeModel,
                                     statusMessage = statusMsg,
-                                    categoryCounts = categoryCounts.toMap()
+                                    categoryCounts = categoryCounts.toMap(),
+                                    logs = runLogs.toList()
                                 )
                             )
                         }
                     )
 
                     activeModel = classification.modelUsed
+                    var batchCopied = 0
+                    var batchFailed = 0
 
                     for (encoded in encodedImages) {
                         currentCoroutineContext().ensureActive()
@@ -179,13 +196,16 @@ class OrganizerEngine(
                             )
                             copyResult.createdFolderUri?.let { createdFolderNames.add(sanitizedCategory) }
                             succeeded++
+                            batchCopied++
                             categoryCounts[sanitizedCategory] =
                                 (categoryCounts[sanitizedCategory] ?: 0) + 1
                             stepMessage = "Organized ${photo.displayName} -> $sanitizedCategory"
                         } else {
                             failed++
+                            batchFailed++
                             val err = copyOutcome.exceptionOrNull()?.message ?: "Copy failed"
-                            if (failureSamples.size < 3) {
+                            appendLog("ERROR: ${photo.displayName} -> $sanitizedCategory: $err")
+                            if (failureSamples.size < 5) {
                                 failureSamples.add("${photo.displayName}: $err")
                             }
                             stepMessage = "Failed ${photo.displayName}: $err"
@@ -200,10 +220,12 @@ class OrganizerEngine(
                                 totalBatches = totalBatches,
                                 activeModel = activeModel,
                                 statusMessage = stepMessage,
-                                categoryCounts = categoryCounts.toMap()
+                                categoryCounts = categoryCounts.toMap(),
+                                logs = runLogs.toList()
                             )
                         )
                     }
+                    appendLog("Batch $currentBatchNumber/$totalBatches complete: $batchCopied copied, $batchFailed failed.")
                 }
             }
 
@@ -218,14 +240,17 @@ class OrganizerEngine(
                         outputTreeUri = outputTreeUri.toString(),
                         createdFolderNames = createdFolderNames.toList(),
                         activeModelUsed = activeModel,
-                        failureSamples = failureSamples.toList()
+                        failureSamples = failureSamples.toList(),
+                        logs = runLogs.toList()
                     )
                 )
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            emit(OrganizerProgress.Error(e.message ?: "Unexpected error"))
+            val msg = e.message ?: "Unexpected error"
+            appendLog("ERROR: $msg")
+            emit(OrganizerProgress.Error(msg, runLogs.toList()))
         }
     }.flowOn(Dispatchers.IO)
 

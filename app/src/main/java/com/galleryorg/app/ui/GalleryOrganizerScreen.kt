@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
@@ -122,6 +124,7 @@ fun GalleryOrganizerScreen(
                     if (progress is OrganizerProgress.Error) {
                         ErrorBannerCard(
                             message = progress.message,
+                            logs = progress.logs,
                             onDismiss = { viewModel.resetToIdle() },
                             onExitApp = onExitApp
                         )
@@ -520,6 +523,10 @@ private fun ProcessingCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            if (progress.logs.isNotEmpty()) {
+                LogPanel(title = "Activity & Error Log", logs = progress.logs)
+            }
+
             if (progress.categoryCounts.isNotEmpty()) {
                 HorizontalDivider()
                 Text(
@@ -640,6 +647,10 @@ private fun ReviewCard(
                         }
                     }
                 }
+            }
+
+            if (summary.logs.isNotEmpty()) {
+                LogPanel(title = "Run Log", logs = summary.logs)
             }
 
             Surface(
@@ -785,6 +796,7 @@ private fun CompletedCard(
 @Composable
 private fun ErrorBannerCard(
     message: String,
+    logs: List<String> = emptyList(),
     onDismiss: () -> Unit,
     onExitApp: () -> Unit
 ) {
@@ -812,11 +824,16 @@ private fun ErrorBannerCard(
                     color = MaterialTheme.colorScheme.onErrorContainer
                 )
             }
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onErrorContainer
-            )
+            SelectionContainer {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+            }
+            if (logs.isNotEmpty()) {
+                LogPanel(title = "Run Log", logs = logs)
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
@@ -826,6 +843,54 @@ private fun ErrorBannerCard(
                 }
                 TextButton(onClick = onExitApp) {
                     Text("Exit App")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogPanel(
+    title: String,
+    logs: List<String>
+) {
+    val logScrollState = rememberScrollState()
+    androidx.compose.runtime.LaunchedEffect(logs.size) {
+        logScrollState.animateScrollTo(logScrollState.maxValue)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 80.dp, max = 200.dp)
+        ) {
+            SelectionContainer {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(logScrollState)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    logs.forEach { line ->
+                        val isError = line.startsWith("ERROR:") || line.contains("Rate limited") || line.contains("unavailable")
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isError) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
                 }
             }
         }

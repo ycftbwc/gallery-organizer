@@ -2,6 +2,8 @@ package com.galleryorg.app.storage
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import java.io.IOException
@@ -80,8 +82,8 @@ class SafGalleryRepository(private val context: Context) {
                 dirCache?.put(categoryName, existingDir to false)
                 existingDir to null
             } else {
-                val created = outputRoot.createDirectory(categoryName)
-                    ?: return Result.failure(IllegalStateException("Failed to create folder '$categoryName' (check write permission)"))
+                val createdResult = createDirectoryWithDiagnostics(outputRoot, categoryName)
+                val created = createdResult.getOrElse { return Result.failure(it) }
                 dirCache?.put(categoryName, created to true)
                 created to created.uri
             }
@@ -91,8 +93,8 @@ class SafGalleryRepository(private val context: Context) {
         val normalizedMime = photo.mimeType
             .takeIf { it.isNotBlank() && !it.equals("image/*", ignoreCase = true) && !it.equals("image/jpg", ignoreCase = true) }
             ?: inferMimeType(finalFileName)
-        val targetFile = targetDir.createFile(normalizedMime, finalFileName)
-            ?: return Result.failure(IllegalStateException("Failed to create output file '$finalFileName'"))
+        val targetFile = createFileWithFallbacks(targetDir, normalizedMime, finalFileName)
+            .getOrElse { return Result.failure(it) }
 
         return try {
             val resolver = context.contentResolver
@@ -165,6 +167,94 @@ class SafGalleryRepository(private val context: Context) {
         }
     }
 
+    private fun createDirectoryWithDiagnostics(
+        outputRoot: DocumentFile,
+        categoryName: String
+    ): Result<DocumentFile> {
+        val resolver = context.contentResolver
+        return try {
+            val createdUri = DocumentsContract.createDocument(
+                resolver,
+                outputRoot.uri,
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                categoryName
+            )
+            if (createdUri != null) {
+                val treeDoc = outputRoot.findFile(categoryName)?.takeIf { it.isDirectory }
+                    ?: DocumentFile.fromSingleUri(context, createdUri)
+                if (treeDoc != null) {
+                    Result.success(treeDoc)
+                } else {
+                    Result.failure(IllegalStateException("Created folder '$categoryName' but DocumentFile wrapper was null"))
+                }
+            } else {
+                val fallback = outputRoot.createDirectory(categoryName)
+                if (fallback != null) {
+                    Result.success(fallback)
+                } else {
+                    Result.failure(IllegalStateException("createDocument returned null for folder '$categoryName' (${outputRoot.uri.authority})"))
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "createDirectory failed for '$categoryName'", e)
+            Result.failure(IllegalStateException("Failed to create folder '$categoryName': ${e.javaClass.simpleName}: ${e.message}"))
+        }
+    }
+
+    private fun createFileWithFallbacks(
+        targetDir: DocumentFile,
+        mimeType: String,
+        finalFileName: String
+    ): Result<DocumentFile> {
+        val resolver = context.contentResolver
+        val attempts = mutableListOf<Pair<String, String>>()
+        attempts.add(mimeType to finalFileName)
+        if (!mimeType.equals("application/octet-stream", ignoreCase = true)) {
+            attempts.add("application/octet-stream" to finalFileName)
+        }
+        val dotIndex = finalFileName.lastIndexOf('.')
+        if (dotIndex > 0) {
+            attempts.add(mimeType to finalFileName.substring(0, dotIndex))
+        }
+        attempts.add("*/*" to finalFileName)
+
+        val errors = mutableListOf<String>()
+        for ((attemptMime, attemptName) in attempts) {
+            try {
+                val createdUri = DocumentsContract.createDocument(
+                    resolver,
+                    targetDir.uri,
+                    attemptMime,
+                    attemptName
+                )
+                if (createdUri != null) {
+                    val doc = DocumentFile.fromSingleUri(context, createdUri)
+                    if (doc != null) {
+                        return Result.success(doc)
+                    }
+                    errors.add("$attemptMime/$attemptName -> null DocumentFile")
+                } else {
+                    errors.add("$attemptMime/$attemptName -> null URI")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "createDocument($attemptMime, $attemptName) failed", e)
+                errors.add("$attemptMime/$attemptName -> ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+
+        val fallbackDoc = targetDir.createFile(mimeType, finalFileName)
+        if (fallbackDoc != null) {
+            return Result.success(fallbackDoc)
+        }
+
+        val detail = errors.firstOrNull() ?: "DocumentsContract returned null"
+        return Result.failure(
+            IllegalStateException(
+                "Failed to create '$finalFileName' (${targetDir.uri.authority}): $detail"
+            )
+        )
+    }
+
     private fun isImageFile(file: DocumentFile): Boolean {
         val type = file.type
         if (type != null && type.startsWith("image/", ignoreCase = true)) {
@@ -179,8 +269,18 @@ class SafGalleryRepository(private val context: Context) {
 
     private fun inferMimeType(fileName: String): String {
         val ext = fileName.substringAfterLast('.', "").lowercase()
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-        return mime ?: "image/jpeg"
+        val explicit = when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            else -> null
+        }
+        if (explicit != null) return explicit
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
 
     private fun resolveUniqueFileName(targetDir: DocumentFile, originalName: String): String {
@@ -207,6 +307,7 @@ class SafGalleryRepository(private val context: Context) {
     }
 
     private companion object {
+        const val TAG = "SafGalleryRepository"
         const val COPY_BUFFER_SIZE = 64 * 1024
         val SUPPORTED_IMAGE_EXTENSIONS = setOf(
             "jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif"

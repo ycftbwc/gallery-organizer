@@ -51,7 +51,8 @@ data class RunSummary(
     val outputTreeUri: String,
     val createdFolderNames: List<String>,
     val activeModelUsed: String,
-    val failureSamples: List<String> = emptyList()
+    val failureSamples: List<String> = emptyList(),
+    val logs: List<String> = emptyList()
 )
 
 sealed class OrganizerProgress {
@@ -66,7 +67,8 @@ sealed class OrganizerProgress {
         val totalBatches: Int,
         val activeModel: String,
         val statusMessage: String,
-        val categoryCounts: Map<String, Int>
+        val categoryCounts: Map<String, Int>,
+        val logs: List<String> = emptyList()
     ) : OrganizerProgress() {
         val percent: Int
             get() = if (totalCount <= 0) 0 else ((processedCount * 100) / totalCount).coerceIn(0, 100)
@@ -78,7 +80,7 @@ sealed class OrganizerProgress {
 
     data class Completed(val message: String, val deletedCount: Int) : OrganizerProgress()
 
-    data class Error(val message: String) : OrganizerProgress()
+    data class Error(val message: String, val logs: List<String> = emptyList()) : OrganizerProgress()
 }
 
 object CategorySanitizer {

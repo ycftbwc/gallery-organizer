@@ -6,6 +6,9 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -24,7 +27,7 @@ class ImageProcessor(private val contentResolver: ContentResolver) {
                 inJustDecodeBounds = true
             }
 
-            val boundsStreamOpened = contentResolver.openInputStream(uri)?.use { stream ->
+            val boundsStreamOpened = openStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, boundsOptions)
                 true
             } ?: false
@@ -45,7 +48,7 @@ class ImageProcessor(private val contentResolver: ContentResolver) {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
 
-            decodedBitmap = contentResolver.openInputStream(uri)?.use { stream ->
+            decodedBitmap = openStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, decodeOptions)
             } ?: return Result.failure(IllegalStateException("BitmapFactory.decodeStream returned null"))
 
@@ -79,6 +82,14 @@ class ImageProcessor(private val contentResolver: ContentResolver) {
             if (decodedBitmap != null && !decodedBitmap.isRecycled) {
                 decodedBitmap.recycle()
             }
+        }
+    }
+
+    private fun openStream(uri: Uri): InputStream? {
+        return if (uri.scheme == "file") {
+            uri.path?.let { FileInputStream(File(it)) }
+        } else {
+            contentResolver.openInputStream(uri)
         }
     }
 

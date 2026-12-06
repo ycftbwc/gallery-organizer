@@ -10,6 +10,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -23,14 +24,19 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
@@ -78,7 +84,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.galleryorg.app.data.CategorizationMode
 import com.galleryorg.app.data.GeminiModels
 import com.galleryorg.app.data.OrganizerProgress
+import com.galleryorg.app.storage.StorageVolumeRoot
+import java.io.File
 import kotlin.math.roundToInt
+
+private enum class FolderPickerTarget {
+    INPUT,
+    OUTPUT
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -116,6 +129,43 @@ fun GalleryOrganizerScreen(
         if (uri != null) {
             viewModel.setOutputDirectory(uri)
         }
+    }
+
+    var directPickerTarget by remember { mutableStateOf<FolderPickerTarget?>(null) }
+
+    directPickerTarget?.let { target ->
+        val roots = remember(uiState.hasAllFilesAccess) { viewModel.getStorageRoots() }
+        val initialUri = if (target == FolderPickerTarget.INPUT) uiState.inputTreeUri else uiState.outputTreeUri
+        val initialPath = remember(initialUri, roots) {
+            val parsed = initialUri?.let { Uri.parse(it) }
+            val filePath = if (parsed?.scheme == "file") parsed.path else null
+            if (filePath != null && File(filePath).isDirectory) {
+                filePath
+            } else {
+                roots.firstOrNull()?.path ?: "/storage/emulated/0"
+            }
+        }
+        DirectFolderPickerDialog(
+            title = if (target == FolderPickerTarget.INPUT) {
+                "Select Input Folder"
+            } else {
+                "Select Organized Output Folder"
+            },
+            roots = roots,
+            initialPath = initialPath,
+            listSubdirectories = viewModel::listSubdirectories,
+            countImagesInDir = viewModel::countImagesInDir,
+            createSubdirectory = viewModel::createSubdirectory,
+            onDismiss = { directPickerTarget = null },
+            onFolderSelected = { chosenPath ->
+                if (target == FolderPickerTarget.INPUT) {
+                    viewModel.setInputDirectoryPath(chosenPath)
+                } else {
+                    viewModel.setOutputDirectoryPath(chosenPath)
+                }
+                directPickerTarget = null
+            }
+        )
     }
 
     Scaffold(
@@ -168,13 +218,25 @@ fun GalleryOrganizerScreen(
                     DirectoryPickerCard(
                         title = "Input Directory (Source Photos)",
                         dirLabel = uiState.inputDirLabel,
-                        onPickDirectory = { inputDirLauncher.launch(null) }
+                        onPickDirectory = {
+                            if (uiState.hasAllFilesAccess) {
+                                directPickerTarget = FolderPickerTarget.INPUT
+                            } else {
+                                inputDirLauncher.launch(null)
+                            }
+                        }
                     )
 
                     DirectoryPickerCard(
                         title = "Organized Photos Directory (Output)",
                         dirLabel = uiState.outputDirLabel,
-                        onPickDirectory = { outputDirLauncher.launch(null) }
+                        onPickDirectory = {
+                            if (uiState.hasAllFilesAccess) {
+                                directPickerTarget = FolderPickerTarget.OUTPUT
+                            } else {
+                                outputDirLauncher.launch(null)
+                            }
+                        }
                     )
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -253,6 +315,7 @@ fun GalleryOrganizerScreen(
         }
     }
 }
+
 
 @Composable
 private fun ApiKeyCard(
@@ -873,6 +936,7 @@ private fun CompletedCard(
     }
 }
 
+
 @Composable
 private fun ErrorBannerCard(
     message: String,
@@ -929,6 +993,7 @@ private fun ErrorBannerCard(
     }
 }
 
+
 @Composable
 private fun LogPanel(
     title: String,
@@ -975,4 +1040,186 @@ private fun LogPanel(
             }
         }
     }
+}
+
+@Composable
+private fun DirectFolderPickerDialog(
+    title: String,
+    roots: List<StorageVolumeRoot>,
+    initialPath: String,
+    listSubdirectories: (String) -> List<File>,
+    countImagesInDir: (String) -> Int,
+    createSubdirectory: (String, String) -> Result<File>,
+    onDismiss: () -> Unit,
+    onFolderSelected: (String) -> Unit
+) {
+    var currentPath by remember { mutableStateOf(initialPath) }
+    var refreshNonce by remember { mutableStateOf(0) }
+    var showNewFolderInput by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+    var folderError by remember { mutableStateOf<String?>(null) }
+
+    val subfolders = remember(currentPath, refreshNonce) { listSubdirectories(currentPath) }
+    val imageCount = remember(currentPath, refreshNonce) { countImagesInDir(currentPath) }
+    val activeRoot = roots.firstOrNull { currentPath == it.path || currentPath.startsWith("${it.path}/") }
+    val canGoUp = activeRoot != null && currentPath != activeRoot.path
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (roots.size > 1) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        roots.forEach { root ->
+                            FilterChip(
+                                selected = activeRoot?.path == root.path,
+                                onClick = {
+                                    currentPath = root.path
+                                    folderError = null
+                                },
+                                label = { Text(root.label) }
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    IconButton(
+                        onClick = {
+                            val parent = File(currentPath).parentFile?.absolutePath
+                            if (parent != null && canGoUp) {
+                                currentPath = parent
+                                folderError = null
+                            }
+                        },
+                        enabled = canGoUp
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Parent folder"
+                        )
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = currentPath,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "$imageCount photo(s) in this folder",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    IconButton(onClick = {
+                        showNewFolderInput = !showNewFolderInput
+                        folderError = null
+                    }) {
+                        Icon(
+                            imageVector = Icons.Default.CreateNewFolder,
+                            contentDescription = "New Folder"
+                        )
+                    }
+                }
+
+                if (showNewFolderInput) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newFolderName,
+                            onValueChange = { newFolderName = it },
+                            label = { Text("Folder name") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(onClick = {
+                            createSubdirectory(currentPath, newFolderName).onSuccess { created ->
+                                currentPath = created.absolutePath
+                                newFolderName = ""
+                                showNewFolderInput = false
+                                folderError = null
+                                refreshNonce++
+                            }.onFailure { err ->
+                                folderError = err.message
+                            }
+                        }) {
+                            Text("Create")
+                        }
+                    }
+                }
+
+                folderError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                HorizontalDivider()
+
+                if (subfolders.isEmpty()) {
+                    Text(
+                        text = "No subfolders",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                    ) {
+                        items(subfolders, key = { it.absolutePath }) { folder ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        currentPath = folder.absolutePath
+                                        folderError = null
+                                    }
+                                    .padding(vertical = 10.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Folder,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = folder.name,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onFolderSelected(currentPath) }) {
+                Text("Select This Folder")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }

@@ -11,8 +11,15 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+
+data class StorageVolumeRoot(
+    val label: String,
+    val path: String
+)
 
 data class GalleryPhoto(
     val uri: Uri,
@@ -30,6 +37,15 @@ data class CopyResult(
 class SafGalleryRepository(private val context: Context) {
 
     fun getDirectoryDisplayName(treeUri: Uri): String {
+        if (treeUri.scheme == "file") {
+            val path = treeUri.path.orEmpty()
+            val primaryPath = Environment.getExternalStorageDirectory().absolutePath
+            if (path == primaryPath) return "Internal Storage"
+            if (path.startsWith("$primaryPath/")) {
+                return path.removePrefix("$primaryPath/")
+            }
+            return File(path).name.ifBlank { path.ifBlank { "Selected Folder" } }
+        }
         val docName = DocumentFile.fromTreeUri(context, treeUri)?.name
         if (!docName.isNullOrBlank()) {
             return docName
@@ -46,7 +62,94 @@ class SafGalleryRepository(private val context: Context) {
         return "Selected Folder"
     }
 
+    fun getStorageRoots(): List<StorageVolumeRoot> {
+        val roots = mutableListOf<StorageVolumeRoot>()
+        val seenPaths = hashSetOf<String>()
+
+        val primary = Environment.getExternalStorageDirectory()
+        if (primary.exists() && primary.isDirectory) {
+            roots.add(StorageVolumeRoot(label = "Internal Storage", path = primary.absolutePath))
+            seenPaths.add(primary.absolutePath)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+            sm?.storageVolumes?.forEach { vol ->
+                val dir = vol.directory
+                if (dir != null && dir.exists() && dir.isDirectory && seenPaths.add(dir.absolutePath)) {
+                    val volLabel = vol.getDescription(context)?.takeIf { it.isNotBlank() }
+                        ?: "SD Card (${vol.uuid ?: dir.name})"
+                    roots.add(StorageVolumeRoot(label = volLabel, path = dir.absolutePath))
+                }
+            }
+        }
+
+        File("/storage").listFiles()?.forEach { dir ->
+            if (dir.isDirectory &&
+                dir.name != "emulated" &&
+                dir.name != "self" &&
+                dir.canRead() &&
+                seenPaths.add(dir.absolutePath)
+            ) {
+                roots.add(StorageVolumeRoot(label = "External (${dir.name})", path = dir.absolutePath))
+            }
+        }
+
+        return roots
+    }
+
+    fun listSubdirectories(dirPath: String): List<File> {
+        val dir = File(dirPath)
+        if (!dir.exists() || !dir.isDirectory) return emptyList()
+        return dir.listFiles()
+            ?.filter { it.isDirectory && !it.name.startsWith(".") }
+            ?.sortedBy { it.name.lowercase() }
+            .orEmpty()
+    }
+
+    fun countImagesInDir(dirPath: String): Int {
+        val dir = File(dirPath)
+        if (!dir.exists() || !dir.isDirectory) return 0
+        return dir.listFiles()?.count { it.isFile && isImageExtension(it.name) } ?: 0
+    }
+
+    fun createSubdirectory(parentPath: String, name: String): Result<File> {
+        val cleaned = name.trim().replace("/", "").replace("\\", "")
+        if (cleaned.isBlank() || cleaned == "." || cleaned == "..") {
+            return Result.failure(IllegalArgumentException("Invalid folder name"))
+        }
+        val target = File(parentPath, cleaned)
+        if (target.exists()) {
+            return if (target.isDirectory) Result.success(target)
+            else Result.failure(IllegalStateException("A file with that name already exists"))
+        }
+        return if (target.mkdirs() || target.isDirectory) {
+            Result.success(target)
+        } else {
+            Result.failure(IllegalStateException("Could not create folder '$cleaned'"))
+        }
+    }
+
     fun listImageFiles(inputTreeUri: Uri): List<GalleryPhoto> {
+        if (inputTreeUri.scheme == "file") {
+            val rootDir = inputTreeUri.path?.let { File(it) } ?: return emptyList()
+            if (!rootDir.exists() || !rootDir.isDirectory) return emptyList()
+            return rootDir.listFiles()
+                ?.asSequence()
+                ?.filter { it.isFile && isImageExtension(it.name) }
+                ?.map { file ->
+                    GalleryPhoto(
+                        uri = Uri.fromFile(file),
+                        displayName = file.name,
+                        mimeType = inferMimeType(file.name),
+                        sizeBytes = file.length()
+                    )
+                }
+                ?.sortedBy { it.displayName.lowercase() }
+                ?.toList()
+                .orEmpty()
+        }
+
         val root = DocumentFile.fromTreeUri(context, inputTreeUri) ?: return emptyList()
         if (!root.exists() || !root.isDirectory) return emptyList()
 
@@ -102,6 +205,34 @@ class SafGalleryRepository(private val context: Context) {
     fun verifyOutputDirectoryWritable(outputTreeUri: Uri): Result<Unit> {
         val probeName = "galleryorg_write_probe_${System.currentTimeMillis()}.jpg"
 
+        if (outputTreeUri.scheme == "file") {
+            val directDir = outputTreeUri.path?.let { File(it) }
+                ?: return Result.failure(IllegalStateException("Invalid output folder path"))
+            if (!directDir.exists() || !directDir.isDirectory) {
+                return Result.failure(IllegalStateException("Output directory does not exist or is not a folder"))
+            }
+            val probe = File(directDir, probeName)
+            return try {
+                if (probe.createNewFile()) {
+                    probe.delete()
+                    Result.success(Unit)
+                } else {
+                    Result.failure(IllegalStateException("Cannot create test file in ${directDir.absolutePath}"))
+                }
+            } catch (e: Exception) {
+                val msg = e.message.orEmpty()
+                val primaryRoot = Environment.getExternalStorageDirectory().absolutePath
+                val isExternalSd = !directDir.absolutePath.startsWith(primaryRoot)
+                val hint = if (msg.contains("Operation not permitted", ignoreCase = true) && isExternalSd) {
+                    "Android blocked creating files on this SD card (${directDir.absolutePath}: Operation not permitted). " +
+                        "Choose an Output Directory on Internal Storage (e.g. Pictures or Documents), or remount the SD card."
+                } else {
+                    "Output directory is not writable (${directDir.absolutePath}): $msg"
+                }
+                Result.failure(IllegalStateException(hint))
+            }
+        }
+
         if (hasAllFilesAccess()) {
             val directDir = resolveDirectoryFile(outputTreeUri)
             if (directDir != null && directDir.exists() && directDir.isDirectory) {
@@ -146,6 +277,15 @@ class SafGalleryRepository(private val context: Context) {
         photo: GalleryPhoto,
         dirCache: MutableMap<String, Pair<DocumentFile, Boolean>>? = null
     ): Result<CopyResult> {
+        if (outputTreeUri.scheme == "file") {
+            val directRoot = outputTreeUri.path?.let { File(it) }
+                ?: return Result.failure(IllegalStateException("Invalid output folder path"))
+            if (!directRoot.exists() || !directRoot.isDirectory) {
+                return Result.failure(IllegalStateException("Output directory does not exist or is not a folder"))
+            }
+            return copyPhotoDirectFile(directRoot, categoryName, photo)
+        }
+
         if (hasAllFilesAccess()) {
             val directRoot = resolveDirectoryFile(outputTreeUri)
             if (directRoot != null && directRoot.exists() && directRoot.isDirectory) {
@@ -254,6 +394,14 @@ class SafGalleryRepository(private val context: Context) {
 
     fun deleteEmptyDirectoryIfPossible(outputTreeUri: Uri, categoryName: String): Boolean {
         return try {
+            if (outputTreeUri.scheme == "file") {
+                val rootPath = outputTreeUri.path ?: return false
+                val directDir = File(File(rootPath), categoryName)
+                return directDir.exists() &&
+                    directDir.isDirectory &&
+                    directDir.list()?.isEmpty() == true &&
+                    directDir.delete()
+            }
             if (hasAllFilesAccess()) {
                 val directDir = resolveDirectoryFile(outputTreeUri)?.let { File(it, categoryName) }
                 if (directDir != null && directDir.exists() && directDir.isDirectory && directDir.list()?.isEmpty() == true) {
@@ -286,8 +434,14 @@ class SafGalleryRepository(private val context: Context) {
 
             val finalFileName = resolveUniqueDirectFileName(targetDir, photo.displayName)
             val targetFile = File(targetDir, finalFileName)
-            val input = context.contentResolver.openInputStream(photo.uri)
-                ?: return Result.failure(IllegalStateException("Cannot read source photo '${photo.displayName}'"))
+            val input: InputStream = if (photo.uri.scheme == "file") {
+                val srcPath = photo.uri.path
+                    ?: return Result.failure(IllegalStateException("Invalid source file path"))
+                FileInputStream(File(srcPath))
+            } else {
+                context.contentResolver.openInputStream(photo.uri)
+                    ?: return Result.failure(IllegalStateException("Cannot read source photo '${photo.displayName}'"))
+            }
 
             input.use { inStream ->
                 FileOutputStream(targetFile).use { outStream ->
@@ -426,10 +580,11 @@ class SafGalleryRepository(private val context: Context) {
         if (type != null && type.startsWith("image/", ignoreCase = true)) {
             return true
         }
-        val extension = file.name
-            ?.substringAfterLast('.', "")
-            ?.lowercase()
-            .orEmpty()
+        return file.name?.let { isImageExtension(it) } ?: false
+    }
+
+    private fun isImageExtension(fileName: String): Boolean {
+        val extension = fileName.substringAfterLast('.', "").lowercase()
         return extension in SUPPORTED_IMAGE_EXTENSIONS
     }
 

@@ -13,6 +13,7 @@ import com.galleryorg.app.data.OrganizerProgress
 import com.galleryorg.app.data.PreferencesStore
 import com.galleryorg.app.engine.OrganizerEngine
 import com.galleryorg.app.storage.SafGalleryRepository
+import com.galleryorg.app.storage.StorageVolumeRoot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class OrganizerUiState(
     val apiKey: String = "",
@@ -77,6 +79,41 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun refreshStoragePermission() {
         _uiState.update { it.copy(hasAllFilesAccess = repository.hasAllFilesAccess()) }
+    }
+
+    fun getStorageRoots(): List<StorageVolumeRoot> = repository.getStorageRoots()
+
+    fun listSubdirectories(path: String): List<File> = repository.listSubdirectories(path)
+
+    fun countImagesInDir(path: String): Int = repository.countImagesInDir(path)
+
+    fun createSubdirectory(parentPath: String, name: String): Result<File> =
+        repository.createSubdirectory(parentPath, name)
+
+    fun setInputDirectoryPath(path: String) {
+        val uri = Uri.fromFile(File(path))
+        val uriString = uri.toString()
+        prefs.setInputTreeUri(uriString)
+        val label = repository.getDirectoryDisplayName(uri)
+        _uiState.update {
+            it.copy(
+                inputTreeUri = uriString,
+                inputDirLabel = label
+            )
+        }
+    }
+
+    fun setOutputDirectoryPath(path: String) {
+        val uri = Uri.fromFile(File(path))
+        val uriString = uri.toString()
+        prefs.setOutputTreeUri(uriString)
+        val label = repository.getDirectoryDisplayName(uri)
+        _uiState.update {
+            it.copy(
+                outputTreeUri = uriString,
+                outputDirLabel = label
+            )
+        }
     }
 
     fun updateApiKey(apiKey: String) {

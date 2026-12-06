@@ -50,7 +50,8 @@ data class RunSummary(
     val records: List<OrganizedFileRecord>,
     val outputTreeUri: String,
     val createdFolderNames: List<String>,
-    val activeModelUsed: String
+    val activeModelUsed: String,
+    val failureSamples: List<String> = emptyList()
 )
 
 sealed class OrganizerProgress {

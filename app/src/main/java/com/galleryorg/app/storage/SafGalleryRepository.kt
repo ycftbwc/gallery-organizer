@@ -62,54 +62,76 @@ class SafGalleryRepository(private val context: Context) {
     fun copyPhotoToCategory(
         outputTreeUri: Uri,
         categoryName: String,
-        photo: GalleryPhoto
-    ): CopyResult? {
-        val outputRoot = DocumentFile.fromTreeUri(context, outputTreeUri) ?: return null
-        if (!outputRoot.exists() || !outputRoot.isDirectory) return null
+        photo: GalleryPhoto,
+        dirCache: MutableMap<String, Pair<DocumentFile, Boolean>>? = null
+    ): Result<CopyResult> {
+        val outputRoot = DocumentFile.fromTreeUri(context, outputTreeUri)
+            ?: return Result.failure(IllegalStateException("Cannot open output directory"))
+        if (!outputRoot.exists() || !outputRoot.isDirectory) {
+            return Result.failure(IllegalStateException("Output directory does not exist or is not a folder"))
+        }
 
-        val existingDir = outputRoot.findFile(categoryName)?.takeIf { it.isDirectory }
-        val (targetDir, createdFolderUri) = if (existingDir != null) {
-            existingDir to null
+        val cached = dirCache?.get(categoryName)
+        val (targetDir, createdFolderUri) = if (cached != null) {
+            cached.first to (if (cached.second) cached.first.uri else null)
         } else {
-            val created = outputRoot.createDirectory(categoryName) ?: return null
-            created to created.uri
+            val existingDir = outputRoot.findFile(categoryName)?.takeIf { it.isDirectory }
+            if (existingDir != null) {
+                dirCache?.put(categoryName, existingDir to false)
+                existingDir to null
+            } else {
+                val created = outputRoot.createDirectory(categoryName)
+                    ?: return Result.failure(IllegalStateException("Failed to create folder '$categoryName' (check write permission)"))
+                dirCache?.put(categoryName, created to true)
+                created to created.uri
+            }
         }
 
         val finalFileName = resolveUniqueFileName(targetDir, photo.displayName)
-        val mimeType = photo.mimeType.ifBlank { inferMimeType(finalFileName) }
-        val targetFile = targetDir.createFile(mimeType, finalFileName) ?: return null
+        val normalizedMime = photo.mimeType
+            .takeIf { it.isNotBlank() && !it.equals("image/*", ignoreCase = true) && !it.equals("image/jpg", ignoreCase = true) }
+            ?: inferMimeType(finalFileName)
+        val targetFile = targetDir.createFile(normalizedMime, finalFileName)
+            ?: return Result.failure(IllegalStateException("Failed to create output file '$finalFileName'"))
 
         return try {
             val resolver = context.contentResolver
-            val copied = resolver.openInputStream(photo.uri)?.use { input ->
-                resolver.openOutputStream(targetFile.uri)?.use { output ->
+            val input = resolver.openInputStream(photo.uri)
+                ?: run {
+                    runCatching { targetFile.delete() }
+                    return Result.failure(IllegalStateException("Cannot read source photo '${photo.displayName}'"))
+                }
+
+            input.use { inStream ->
+                val output = resolver.openOutputStream(targetFile.uri)
+                    ?: run {
+                        runCatching { targetFile.delete() }
+                        return Result.failure(IllegalStateException("Cannot write destination photo '$finalFileName'"))
+                    }
+                output.use { outStream ->
                     val buffer = ByteArray(COPY_BUFFER_SIZE)
                     while (true) {
-                        val read = input.read(buffer)
+                        val read = inStream.read(buffer)
                         if (read == -1) break
-                        output.write(buffer, 0, read)
+                        outStream.write(buffer, 0, read)
                     }
-                    output.flush()
-                    true
-                } ?: false
-            } ?: false
-
-            if (!copied) {
-                runCatching { targetFile.delete() }
-                return null
+                    outStream.flush()
+                }
             }
 
-            CopyResult(
-                targetUri = targetFile.uri,
-                finalFileName = targetFile.name ?: finalFileName,
-                createdFolderUri = createdFolderUri
+            Result.success(
+                CopyResult(
+                    targetUri = targetFile.uri,
+                    finalFileName = targetFile.name ?: finalFileName,
+                    createdFolderUri = createdFolderUri
+                )
             )
-        } catch (_: IOException) {
+        } catch (e: IOException) {
             runCatching { targetFile.delete() }
-            null
-        } catch (_: SecurityException) {
+            Result.failure(e)
+        } catch (e: SecurityException) {
             runCatching { targetFile.delete() }
-            null
+            Result.failure(e)
         }
     }
 

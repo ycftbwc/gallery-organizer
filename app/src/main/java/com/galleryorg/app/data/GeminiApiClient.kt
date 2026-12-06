@@ -234,7 +234,7 @@ class GeminiApiClient(
         userCriteria: String,
         existingCategories: Set<String>,
         images: List<EncodedImage>,
-        onStatusUpdate: (String) -> Unit = {}
+        onStatusUpdate: suspend (String) -> Unit = {}
     ): BatchClassificationResult {
         if (images.isEmpty()) {
             return BatchClassificationResult(emptyMap(), preferredModel)

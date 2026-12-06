@@ -615,6 +615,33 @@ private fun ReviewCard(
                 style = MaterialTheme.typography.bodyMedium
             )
 
+            if (summary.failureSamples.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Failure details:",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        summary.failureSamples.forEach { sample ->
+                            Text(
+                                text = "• $sample",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+            }
+
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer,
                 shape = MaterialTheme.shapes.small,
@@ -655,6 +682,7 @@ private fun ReviewCard(
 
             Button(
                 onClick = { showConfirmDeleteDialog = true },
+                enabled = summary.succeeded > 0,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.error
@@ -672,7 +700,7 @@ private fun ReviewCard(
                 onClick = onReject,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Reject & Delete Organized")
+                Text(if (summary.succeeded > 0) "Reject & Delete Organized" else "Back")
             }
         }
     }

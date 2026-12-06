@@ -15,7 +15,7 @@ class ImageProcessor(private val contentResolver: ContentResolver) {
         uri: Uri,
         maxDimension: Int = 448,
         jpegQuality: Int = 70
-    ): String? {
+    ): Result<String> {
         var decodedBitmap: Bitmap? = null
         var scaledBitmap: Bitmap? = null
 
@@ -24,14 +24,19 @@ class ImageProcessor(private val contentResolver: ContentResolver) {
                 inJustDecodeBounds = true
             }
 
-            contentResolver.openInputStream(uri)?.use { stream ->
+            val boundsStreamOpened = contentResolver.openInputStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, boundsOptions)
-            } ?: return null
+                true
+            } ?: false
+
+            if (!boundsStreamOpened) {
+                return Result.failure(IllegalStateException("Unable to open input stream for image"))
+            }
 
             val srcWidth = boundsOptions.outWidth
             val srcHeight = boundsOptions.outHeight
             if (srcWidth <= 0 || srcHeight <= 0) {
-                return null
+                return Result.failure(IllegalStateException("Unable to decode image bounds (${srcWidth}x$srcHeight)"))
             }
 
             val sampleSize = calculateInSampleSize(srcWidth, srcHeight, maxDimension)
@@ -42,7 +47,7 @@ class ImageProcessor(private val contentResolver: ContentResolver) {
 
             decodedBitmap = contentResolver.openInputStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, decodeOptions)
-            } ?: return null
+            } ?: return Result.failure(IllegalStateException("BitmapFactory.decodeStream returned null"))
 
             val targetBitmap = if (decodedBitmap.width > maxDimension || decodedBitmap.height > maxDimension) {
                 val scale = maxDimension.toFloat() / max(decodedBitmap.width, decodedBitmap.height).toFloat()
@@ -61,12 +66,12 @@ class ImageProcessor(private val contentResolver: ContentResolver) {
                 outputStream
             )
             if (!compressed) {
-                return null
+                return Result.failure(IllegalStateException("JPEG compression failed"))
             }
 
-            Base64.encodeToString(outputStream.toByteArray(), Base64.NO_WRAP)
-        } catch (_: Throwable) {
-            null
+            Result.success(Base64.encodeToString(outputStream.toByteArray(), Base64.NO_WRAP))
+        } catch (t: Throwable) {
+            Result.failure(t)
         } finally {
             if (scaledBitmap != null && scaledBitmap !== decodedBitmap && !scaledBitmap.isRecycled) {
                 scaledBitmap.recycle()

@@ -1,6 +1,7 @@
 package com.galleryorg.app.engine
 
 import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
 import com.galleryorg.app.data.CategorizationMode
 import com.galleryorg.app.data.CategorySanitizer
 import com.galleryorg.app.data.EncodedImage
@@ -54,6 +55,8 @@ class OrganizerEngine(
             val categoryCounts = linkedMapOf<String, Int>()
             val records = mutableListOf<OrganizedFileRecord>()
             val createdFolderNames = linkedSetOf<String>()
+            val failureSamples = mutableListOf<String>()
+            val dirCache = mutableMapOf<String, Pair<DocumentFile, Boolean>>()
 
             var processedCount = 0
             var succeeded = 0
@@ -81,7 +84,8 @@ class OrganizerEngine(
 
                 for ((indexInBatch, photo) in batch.withIndex()) {
                     currentCoroutineContext().ensureActive()
-                    val base64 = imageProcessor.encodeImageForGemini(photo.uri)
+                    val encodeResult = imageProcessor.encodeImageForGemini(photo.uri)
+                    val base64 = encodeResult.getOrNull()
                     if (base64 != null) {
                         encodedImages.add(
                             EncodedImage(
@@ -95,6 +99,10 @@ class OrganizerEngine(
                     } else {
                         failed++
                         processedCount++
+                        if (failureSamples.size < 3) {
+                            val err = encodeResult.exceptionOrNull()?.message ?: "Image decode failed"
+                            failureSamples.add("${photo.displayName}: $err")
+                        }
                     }
                 }
 
@@ -117,7 +125,20 @@ class OrganizerEngine(
                         mode = mode,
                         userCriteria = userCriteria,
                         existingCategories = discoveredCategories.toSet(),
-                        images = encodedImages
+                        images = encodedImages,
+                        onStatusUpdate = { statusMsg ->
+                            emit(
+                                OrganizerProgress.Processing(
+                                    processedCount = processedCount,
+                                    totalCount = photos.size,
+                                    currentBatch = currentBatchNumber,
+                                    totalBatches = totalBatches,
+                                    activeModel = activeModel,
+                                    statusMessage = statusMsg,
+                                    categoryCounts = categoryCounts.toMap()
+                                )
+                            )
+                        }
                     )
 
                     activeModel = classification.modelUsed
@@ -138,12 +159,15 @@ class OrganizerEngine(
 
                         discoveredCategories.add(sanitizedCategory)
 
-                        val copyResult = repository.copyPhotoToCategory(
+                        val copyOutcome = repository.copyPhotoToCategory(
                             outputTreeUri = outputTreeUri,
                             categoryName = sanitizedCategory,
-                            photo = photo
+                            photo = photo,
+                            dirCache = dirCache
                         )
+                        val copyResult = copyOutcome.getOrNull()
 
+                        val stepMessage: String
                         if (copyResult != null) {
                             records.add(
                                 OrganizedFileRecord(
@@ -157,8 +181,14 @@ class OrganizerEngine(
                             succeeded++
                             categoryCounts[sanitizedCategory] =
                                 (categoryCounts[sanitizedCategory] ?: 0) + 1
+                            stepMessage = "Organized ${photo.displayName} -> $sanitizedCategory"
                         } else {
                             failed++
+                            val err = copyOutcome.exceptionOrNull()?.message ?: "Copy failed"
+                            if (failureSamples.size < 3) {
+                                failureSamples.add("${photo.displayName}: $err")
+                            }
+                            stepMessage = "Failed ${photo.displayName}: $err"
                         }
                         processedCount++
 
@@ -169,7 +199,7 @@ class OrganizerEngine(
                                 currentBatch = currentBatchNumber,
                                 totalBatches = totalBatches,
                                 activeModel = activeModel,
-                                statusMessage = "Organized ${photo.displayName} -> $sanitizedCategory",
+                                statusMessage = stepMessage,
                                 categoryCounts = categoryCounts.toMap()
                             )
                         )
@@ -187,7 +217,8 @@ class OrganizerEngine(
                         records = records.toList(),
                         outputTreeUri = outputTreeUri.toString(),
                         createdFolderNames = createdFolderNames.toList(),
-                        activeModelUsed = activeModel
+                        activeModelUsed = activeModel,
+                        failureSamples = failureSamples.toList()
                     )
                 )
             )

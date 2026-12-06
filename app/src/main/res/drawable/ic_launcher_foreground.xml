@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Stylized photo gallery folder in white, centered within safe zone (24..84) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,36 L48,36 L52,41 L74,41 C76.2,41 78,42.8 78,45 L78,71 C78,73.2 76.2,75 74,75 L34,75 C31.8,75 30,73.2 30,71 L30,40 C30,37.8 31.8,36 34,36 Z" />
+
+    <!-- Inner photo mountain silhouette cutout -->
+    <path
+        android:fillColor="#1B2A4A"
+        android:pathData="M36,69 L45,57 L52,65 L59,55 L72,69 Z" />
+
+    <!-- Inner photo sun circle -->
+    <path
+        android:fillColor="#64FFDA"
+        android:pathData="M43,49 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+
+    <!-- AI 4-point sparkle in cyan at top-right -->
+    <path
+        android:fillColor="#64FFDA"
+        android:pathData="M74,26 L75.8,31.2 L81,33 L75.8,34.8 L74,40 L72.2,34.8 L67,33 L72.2,31.2 Z" />
+
+</vector>

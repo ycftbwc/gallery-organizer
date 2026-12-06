@@ -1,0 +1,229 @@
+package com.galleryorg.app.engine
+
+import android.net.Uri
+import com.galleryorg.app.data.CategorizationMode
+import com.galleryorg.app.data.CategorySanitizer
+import com.galleryorg.app.data.EncodedImage
+import com.galleryorg.app.data.GeminiApiClient
+import com.galleryorg.app.data.ImageProcessor
+import com.galleryorg.app.data.OrganizedFileRecord
+import com.galleryorg.app.data.OrganizerProgress
+import com.galleryorg.app.data.RunSummary
+import com.galleryorg.app.storage.GalleryPhoto
+import com.galleryorg.app.storage.SafGalleryRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+
+class OrganizerEngine(
+    private val repository: SafGalleryRepository,
+    private val imageProcessor: ImageProcessor,
+    private val geminiApiClient: GeminiApiClient = GeminiApiClient()
+) {
+
+    fun organize(
+        apiKey: String,
+        preferredModel: String,
+        inputTreeUri: Uri,
+        outputTreeUri: Uri,
+        mode: CategorizationMode,
+        userCriteria: String,
+        batchSize: Int = 10
+    ): Flow<OrganizerProgress> = flow {
+        try {
+            emit(OrganizerProgress.Scanning(0))
+
+            val photos = repository.listImageFiles(inputTreeUri)
+            if (photos.isEmpty()) {
+                emit(OrganizerProgress.Error("No images found in the selected input directory."))
+                return@flow
+            }
+
+            emit(OrganizerProgress.Scanning(photos.size))
+
+            val effectiveBatchSize = batchSize.coerceIn(1, 12)
+            val batches = photos.chunked(effectiveBatchSize)
+            val totalBatches = batches.size
+
+            val discoveredCategories = linkedSetOf<String>()
+            val categoryCounts = linkedMapOf<String, Int>()
+            val records = mutableListOf<OrganizedFileRecord>()
+            val createdFolderNames = linkedSetOf<String>()
+
+            var processedCount = 0
+            var succeeded = 0
+            var failed = 0
+            var activeModel = preferredModel
+
+            for ((batchIndex, batch) in batches.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                val currentBatchNumber = batchIndex + 1
+
+                emit(
+                    OrganizerProgress.Processing(
+                        processedCount = processedCount,
+                        totalCount = photos.size,
+                        currentBatch = currentBatchNumber,
+                        totalBatches = totalBatches,
+                        activeModel = activeModel,
+                        statusMessage = "Encoding batch $currentBatchNumber of $totalBatches...",
+                        categoryCounts = categoryCounts.toMap()
+                    )
+                )
+
+                val encodedImages = mutableListOf<EncodedImage>()
+                val photoByIndex = mutableMapOf<Int, GalleryPhoto>()
+
+                for ((indexInBatch, photo) in batch.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    val base64 = imageProcessor.encodeImageForGemini(photo.uri)
+                    if (base64 != null) {
+                        encodedImages.add(
+                            EncodedImage(
+                                index = indexInBatch,
+                                sourceUri = photo.uri.toString(),
+                                displayName = photo.displayName,
+                                base64Jpeg = base64
+                            )
+                        )
+                        photoByIndex[indexInBatch] = photo
+                    } else {
+                        failed++
+                        processedCount++
+                    }
+                }
+
+                if (encodedImages.isNotEmpty()) {
+                    emit(
+                        OrganizerProgress.Processing(
+                            processedCount = processedCount,
+                            totalCount = photos.size,
+                            currentBatch = currentBatchNumber,
+                            totalBatches = totalBatches,
+                            activeModel = activeModel,
+                            statusMessage = "Classifying batch $currentBatchNumber of $totalBatches with Gemini...",
+                            categoryCounts = categoryCounts.toMap()
+                        )
+                    )
+
+                    val classification = geminiApiClient.classifyBatch(
+                        apiKey = apiKey,
+                        preferredModel = activeModel,
+                        mode = mode,
+                        userCriteria = userCriteria,
+                        existingCategories = discoveredCategories.toSet(),
+                        images = encodedImages
+                    )
+
+                    activeModel = classification.modelUsed
+
+                    for (encoded in encodedImages) {
+                        currentCoroutineContext().ensureActive()
+                        val photo = photoByIndex[encoded.index] ?: continue
+                        val rawCategory = classification.categoriesByIndex[encoded.index]
+                        val fallbackCategory = if (mode == CategorizationMode.AUTO) {
+                            CategorySanitizer.UNCATEGORIZED_CATEGORY
+                        } else {
+                            CategorySanitizer.OTHER_CATEGORY
+                        }
+                        val sanitizedCategory = CategorySanitizer.sanitizeFolderName(
+                            raw = rawCategory.orEmpty(),
+                            fallback = fallbackCategory
+                        )
+
+                        discoveredCategories.add(sanitizedCategory)
+
+                        val copyResult = repository.copyPhotoToCategory(
+                            outputTreeUri = outputTreeUri,
+                            categoryName = sanitizedCategory,
+                            photo = photo
+                        )
+
+                        if (copyResult != null) {
+                            records.add(
+                                OrganizedFileRecord(
+                                    sourceUri = photo.uri.toString(),
+                                    targetUri = copyResult.targetUri.toString(),
+                                    fileName = copyResult.finalFileName,
+                                    category = sanitizedCategory
+                                )
+                            )
+                            copyResult.createdFolderUri?.let { createdFolderNames.add(sanitizedCategory) }
+                            succeeded++
+                            categoryCounts[sanitizedCategory] =
+                                (categoryCounts[sanitizedCategory] ?: 0) + 1
+                        } else {
+                            failed++
+                        }
+                        processedCount++
+
+                        emit(
+                            OrganizerProgress.Processing(
+                                processedCount = processedCount,
+                                totalCount = photos.size,
+                                currentBatch = currentBatchNumber,
+                                totalBatches = totalBatches,
+                                activeModel = activeModel,
+                                statusMessage = "Organized ${photo.displayName} -> $sanitizedCategory",
+                                categoryCounts = categoryCounts.toMap()
+                            )
+                        )
+                    }
+                }
+            }
+
+            emit(
+                OrganizerProgress.ReadyForReview(
+                    RunSummary(
+                        totalProcessed = processedCount,
+                        succeeded = succeeded,
+                        failed = failed,
+                        categoryCounts = categoryCounts.toMap(),
+                        records = records.toList(),
+                        outputTreeUri = outputTreeUri.toString(),
+                        createdFolderNames = createdFolderNames.toList(),
+                        activeModelUsed = activeModel
+                    )
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            emit(OrganizerProgress.Error(e.message ?: "Unexpected error"))
+        }
+    }.flowOn(Dispatchers.IO)
+
+    suspend fun acceptAndDeleteOriginals(summary: RunSummary): Int = withContext(Dispatchers.IO) {
+        var deletedCount = 0
+        for (record in summary.records) {
+            val targetUri = Uri.parse(record.targetUri)
+            if (repository.fileExists(targetUri)) {
+                val sourceUri = Uri.parse(record.sourceUri)
+                if (repository.deleteFile(sourceUri)) {
+                    deletedCount++
+                }
+            }
+        }
+        deletedCount
+    }
+
+    suspend fun rejectAndCleanupOrganized(summary: RunSummary): Int = withContext(Dispatchers.IO) {
+        var deletedCount = 0
+        for (record in summary.records) {
+            val targetUri = Uri.parse(record.targetUri)
+            if (repository.deleteFile(targetUri)) {
+                deletedCount++
+            }
+        }
+        val outputTree = Uri.parse(summary.outputTreeUri)
+        for (folderName in summary.createdFolderNames) {
+            repository.deleteEmptyDirectoryIfPossible(outputTree, folderName)
+        }
+        deletedCount
+    }
+}

@@ -1,0 +1,21 @@
+# Gradle
+.gradle/
+build/
+app/build/
+
+# Android / IDE
+*.iml
+.idea/
+local.properties
+.cxx/
+
+# Keystores
+*.jks
+*.keystore
+
+# Orchestrator
+.orchestrator/
+
+# OS
+.DS_Store
+Thumbs.db

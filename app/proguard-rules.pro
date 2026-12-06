@@ -16,3 +16,6 @@
 -keepclasseswithmembers class com.galleryorg.app.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# Keep rules for ONNX Runtime Android JNI
+-keep class ai.onnxruntime.** { *; }

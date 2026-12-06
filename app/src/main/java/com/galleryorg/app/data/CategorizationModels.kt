@@ -7,6 +7,11 @@ enum class CategorizationMode {
     CUSTOM
 }
 
+enum class AiEngineMode {
+    LOCAL_FAST,
+    CLOUD_GEMINI
+}
+
 object GeminiModels {
     const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
     val FALLBACK_CHAIN = listOf(

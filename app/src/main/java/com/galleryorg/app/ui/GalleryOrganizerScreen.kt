@@ -81,6 +81,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.galleryorg.app.data.AiEngineMode
 import com.galleryorg.app.data.CategorizationMode
 import com.galleryorg.app.data.GeminiModels
 import com.galleryorg.app.data.OrganizerProgress
@@ -203,17 +204,33 @@ fun GalleryOrganizerScreen(
                         )
                     }
 
-                    ApiKeyCard(
-                        apiKey = uiState.apiKey,
-                        onApiKeyChange = viewModel::updateApiKey
+                    EngineSelectorCard(
+                        engineMode = uiState.engineMode,
+                        onEngineModeChange = viewModel::updateEngineMode
                     )
 
-                    ModelAndBatchCard(
-                        selectedModel = uiState.selectedModel,
-                        onModelSelected = viewModel::updateSelectedModel,
-                        batchSize = uiState.batchSize,
-                        onBatchSizeChange = viewModel::updateBatchSize
-                    )
+                    if (uiState.engineMode == AiEngineMode.LOCAL_FAST) {
+                        LocalModelCard(
+                            modelReady = uiState.localModelReady,
+                            cachedSizeMb = uiState.localModelSizeMb,
+                            isDownloading = uiState.isDownloadingLocalModel,
+                            statusText = uiState.localModelStatusText,
+                            onDownloadClick = viewModel::downloadLocalModel,
+                            onClearClick = viewModel::clearLocalModel
+                        )
+                    } else {
+                        ApiKeyCard(
+                            apiKey = uiState.apiKey,
+                            onApiKeyChange = viewModel::updateApiKey
+                        )
+
+                        ModelAndBatchCard(
+                            selectedModel = uiState.selectedModel,
+                            onModelSelected = viewModel::updateSelectedModel,
+                            batchSize = uiState.batchSize,
+                            onBatchSizeChange = viewModel::updateBatchSize
+                        )
+                    }
 
                     DirectoryPickerCard(
                         title = "Input Directory (Source Photos)",
@@ -316,6 +333,107 @@ fun GalleryOrganizerScreen(
     }
 }
 
+
+@Composable
+private fun EngineSelectorCard(
+    engineMode: AiEngineMode,
+    onEngineModeChange: (AiEngineMode) -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "AI Processing Engine",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = engineMode == AiEngineMode.LOCAL_FAST,
+                    onClick = { onEngineModeChange(AiEngineMode.LOCAL_FAST) },
+                    label = { Text("Fast Local (Offline)") }
+                )
+                FilterChip(
+                    selected = engineMode == AiEngineMode.CLOUD_GEMINI,
+                    onClick = { onEngineModeChange(AiEngineMode.CLOUD_GEMINI) },
+                    label = { Text("Cloud Gemini") }
+                )
+            }
+            Text(
+                text = if (engineMode == AiEngineMode.LOCAL_FAST) {
+                    "Runs Apple MobileCLIP2-S0 directly on your phone. Zero API key, zero rate limits, and super fast."
+                } else {
+                    "Uses your Gemini Free Tier API key for cloud reasoning and custom prompt flexibility."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun LocalModelCard(
+    modelReady: Boolean,
+    cachedSizeMb: Long,
+    isDownloading: Boolean,
+    statusText: String?,
+    onDownloadClick: () -> Unit,
+    onClearClick: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "On-Device Vision-Language Model",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Text(
+                text = if (modelReady) {
+                    "MobileCLIP2-S0 ready offline (${cachedSizeMb} MB cached)"
+                } else {
+                    "Requires one-time download (~107 MB). Automatically downloads on Start if not cached."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (modelReady) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            )
+            if (statusText != null) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (isDownloading) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!modelReady) {
+                    OutlinedButton(
+                        onClick = onDownloadClick,
+                        enabled = !isDownloading
+                    ) {
+                        Text(if (isDownloading) "Downloading..." else "Download Model")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onClearClick,
+                        enabled = !isDownloading
+                    ) {
+                        Text("Clear Cached Model")
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun ApiKeyCard(

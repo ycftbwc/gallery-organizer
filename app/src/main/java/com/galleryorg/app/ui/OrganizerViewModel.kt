@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.galleryorg.app.data.AiEngineMode
 import com.galleryorg.app.data.CategorizationMode
 import com.galleryorg.app.data.GeminiApiClient
 import com.galleryorg.app.data.GeminiModels
@@ -12,6 +13,7 @@ import com.galleryorg.app.data.ImageProcessor
 import com.galleryorg.app.data.OrganizerProgress
 import com.galleryorg.app.data.PreferencesStore
 import com.galleryorg.app.engine.OrganizerEngine
+import com.galleryorg.app.local.LocalModelManager
 import com.galleryorg.app.storage.SafGalleryRepository
 import com.galleryorg.app.storage.StorageVolumeRoot
 import kotlinx.coroutines.CancellationException
@@ -24,6 +26,11 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 data class OrganizerUiState(
+    val engineMode: AiEngineMode = AiEngineMode.LOCAL_FAST,
+    val localModelReady: Boolean = false,
+    val localModelSizeMb: Long = 0L,
+    val isDownloadingLocalModel: Boolean = false,
+    val localModelStatusText: String? = null,
     val apiKey: String = "",
     val selectedModel: String = GeminiModels.DEFAULT_MODEL,
     val inputTreeUri: String? = null,
@@ -43,7 +50,8 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
     private val repository = SafGalleryRepository(application)
     private val imageProcessor = ImageProcessor(application.contentResolver)
     private val geminiApiClient = GeminiApiClient()
-    private val engine = OrganizerEngine(repository, imageProcessor, geminiApiClient)
+    private val localModelManager = LocalModelManager(application)
+    private val engine = OrganizerEngine(repository, imageProcessor, geminiApiClient, localModelManager)
 
     private val _uiState = MutableStateFlow(OrganizerUiState())
     val uiState: StateFlow<OrganizerUiState> = _uiState.asStateFlow()
@@ -66,6 +74,9 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
         } ?: "Not selected"
 
         _uiState.value = OrganizerUiState(
+            engineMode = prefs.getEngineMode(),
+            localModelReady = localModelManager.isModelReady(),
+            localModelSizeMb = localModelManager.getCachedSizeMb(),
             apiKey = savedApiKey,
             selectedModel = savedModel,
             inputTreeUri = savedInputUri,
@@ -75,6 +86,69 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
             batchSize = savedBatchSize,
             hasAllFilesAccess = repository.hasAllFilesAccess()
         )
+    }
+
+    fun updateEngineMode(mode: AiEngineMode) {
+        prefs.setEngineMode(mode)
+        _uiState.update { it.copy(engineMode = mode) }
+    }
+
+    fun refreshLocalModelState() {
+        _uiState.update {
+            it.copy(
+                localModelReady = localModelManager.isModelReady(),
+                localModelSizeMb = localModelManager.getCachedSizeMb()
+            )
+        }
+    }
+
+    fun downloadLocalModel() {
+        if (_uiState.value.isDownloadingLocalModel) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isDownloadingLocalModel = true,
+                    localModelStatusText = "Starting MobileCLIP2-S0 download (~107 MB)..."
+                )
+            }
+            val result = localModelManager.ensureModelsDownloaded { dl ->
+                val pct = if (dl.totalBytes > 0L) {
+                    ((dl.downloadedBytes * 100L) / dl.totalBytes).toInt().coerceIn(0, 100)
+                } else {
+                    0
+                }
+                val mbDone = dl.downloadedBytes / (1024.0 * 1024.0)
+                val mbTotal = dl.totalBytes / (1024.0 * 1024.0)
+                _uiState.update {
+                    it.copy(
+                        localModelStatusText = "Downloading ${dl.fileName} (${dl.fileIndex + 1}/${dl.totalFiles}): %.1f / %.1f MB ($pct%%)".format(mbDone, mbTotal)
+                    )
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    isDownloadingLocalModel = false,
+                    localModelReady = localModelManager.isModelReady(),
+                    localModelSizeMb = localModelManager.getCachedSizeMb(),
+                    localModelStatusText = if (result.isSuccess) {
+                        "MobileCLIP2-S0 ready offline."
+                    } else {
+                        "Download failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
+                    }
+                )
+            }
+        }
+    }
+
+    fun clearLocalModel() {
+        localModelManager.clearModels()
+        _uiState.update {
+            it.copy(
+                localModelReady = false,
+                localModelSizeMb = 0L,
+                localModelStatusText = "Cached local model deleted."
+            )
+        }
     }
 
     fun refreshStoragePermission() {
@@ -178,7 +252,7 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun startOrganizing() {
         val state = _uiState.value
-        if (state.apiKey.isBlank()) {
+        if (state.engineMode == AiEngineMode.CLOUD_GEMINI && state.apiKey.isBlank()) {
             _uiState.update { it.copy(progress = OrganizerProgress.Error("Please enter your Gemini API key.")) }
             return
         }
@@ -206,16 +280,29 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
         organizeJob?.cancel()
         organizeJob = viewModelScope.launch {
             try {
-                engine.organize(
-                    apiKey = state.apiKey.trim(),
-                    preferredModel = state.selectedModel,
-                    inputTreeUri = Uri.parse(inputUriStr),
-                    outputTreeUri = Uri.parse(outputUriStr),
-                    mode = state.mode,
-                    userCriteria = state.userCriteria.trim(),
-                    batchSize = state.batchSize
-                ).collect { progress ->
+                val flow = if (state.engineMode == AiEngineMode.LOCAL_FAST) {
+                    engine.organizeLocalFast(
+                        inputTreeUri = Uri.parse(inputUriStr),
+                        outputTreeUri = Uri.parse(outputUriStr),
+                        mode = state.mode,
+                        userCriteria = state.userCriteria.trim()
+                    )
+                } else {
+                    engine.organize(
+                        apiKey = state.apiKey.trim(),
+                        preferredModel = state.selectedModel,
+                        inputTreeUri = Uri.parse(inputUriStr),
+                        outputTreeUri = Uri.parse(outputUriStr),
+                        mode = state.mode,
+                        userCriteria = state.userCriteria.trim(),
+                        batchSize = state.batchSize
+                    )
+                }
+                flow.collect { progress ->
                     _uiState.update { it.copy(progress = progress) }
+                    if (progress is OrganizerProgress.ReadyForReview || progress is OrganizerProgress.Error) {
+                        refreshLocalModelState()
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e

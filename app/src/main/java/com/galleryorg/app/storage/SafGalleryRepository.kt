@@ -366,6 +366,18 @@ class SafGalleryRepository(private val context: Context) {
         }
     }
 
+    fun openInputStream(uri: Uri): InputStream? {
+        return try {
+            if (uri.scheme == "file") {
+                uri.path?.let { FileInputStream(File(it)) }
+            } else {
+                context.contentResolver.openInputStream(uri)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun fileExists(uri: Uri): Boolean {
         return try {
             if (uri.scheme == "file") {

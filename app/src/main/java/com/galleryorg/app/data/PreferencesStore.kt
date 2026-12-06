@@ -66,6 +66,15 @@ class PreferencesStore(context: Context) {
         prefs.edit().putInt(KEY_BATCH_SIZE, size.coerceIn(MIN_BATCH_SIZE, MAX_BATCH_SIZE)).apply()
     }
 
+    fun getEngineMode(): AiEngineMode {
+        val raw = prefs.getString(KEY_ENGINE_MODE, null)
+        return AiEngineMode.entries.firstOrNull { it.name == raw } ?: AiEngineMode.LOCAL_FAST
+    }
+
+    fun setEngineMode(mode: AiEngineMode) {
+        prefs.edit().putString(KEY_ENGINE_MODE, mode.name).apply()
+    }
+
     companion object {
         private const val ENCRYPTED_PREFS_NAME = "gallery_organizer_secure_prefs"
         private const val FALLBACK_PREFS_NAME = "gallery_organizer_prefs"
@@ -75,6 +84,7 @@ class PreferencesStore(context: Context) {
         private const val KEY_INPUT_TREE_URI = "input_tree_uri"
         private const val KEY_OUTPUT_TREE_URI = "output_tree_uri"
         private const val KEY_BATCH_SIZE = "batch_size"
+        private const val KEY_ENGINE_MODE = "engine_mode"
 
         private const val DEFAULT_BATCH_SIZE = 10
         private const val MIN_BATCH_SIZE = 4

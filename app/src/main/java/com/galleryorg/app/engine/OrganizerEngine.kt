@@ -10,10 +10,18 @@ import com.galleryorg.app.data.ImageProcessor
 import com.galleryorg.app.data.OrganizedFileRecord
 import com.galleryorg.app.data.OrganizerProgress
 import com.galleryorg.app.data.RunSummary
+import com.galleryorg.app.local.CategoryConcept
+import com.galleryorg.app.local.LocalCategorizationPlanner
+import com.galleryorg.app.local.LocalModelManager
+import com.galleryorg.app.local.LocalVisionLanguageEngine
 import com.galleryorg.app.storage.GalleryPhoto
 import com.galleryorg.app.storage.SafGalleryRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -24,7 +32,8 @@ import kotlinx.coroutines.withContext
 class OrganizerEngine(
     private val repository: SafGalleryRepository,
     private val imageProcessor: ImageProcessor,
-    private val geminiApiClient: GeminiApiClient = GeminiApiClient()
+    private val geminiApiClient: GeminiApiClient = GeminiApiClient(),
+    private val localModelManager: LocalModelManager? = null
 ) {
 
     fun organize(
@@ -467,6 +476,281 @@ class OrganizerEngine(
         }
     }.flowOn(Dispatchers.IO)
 
+    fun organizeLocalFast(
+        inputTreeUri: Uri,
+        outputTreeUri: Uri,
+        mode: CategorizationMode,
+        userCriteria: String
+    ): Flow<OrganizerProgress> = flow {
+        val modelMgr = localModelManager
+            ?: throw IllegalStateException("LocalModelManager is required for Fast Local Mode")
+        val runLogs = ArrayDeque<String>()
+        fun appendLog(entry: String) {
+            if (runLogs.size >= 120) {
+                runLogs.removeFirst()
+            }
+            runLogs.addLast(entry)
+        }
+
+        try {
+            emit(OrganizerProgress.Scanning(0))
+
+            repository.verifyOutputDirectoryWritable(outputTreeUri).onFailure { err ->
+                val msg = err.message ?: "Output directory is not writable."
+                appendLog("ERROR: $msg")
+                emit(OrganizerProgress.Error(msg, runLogs.toList()))
+                return@flow
+            }
+
+            val customConcepts: List<CategoryConcept> = if (mode == CategorizationMode.CUSTOM) {
+                val parsed = LocalCategorizationPlanner.parseCustomCriteria(userCriteria)
+                if (parsed.isEmpty()) {
+                    emit(OrganizerProgress.Error("Could not extract any categories from your custom rules."))
+                    return@flow
+                }
+                parsed
+            } else {
+                emptyList()
+            }
+
+            val photos = repository.listImageFiles(inputTreeUri)
+            if (photos.isEmpty()) {
+                emit(OrganizerProgress.Error("No images found in the selected input directory."))
+                return@flow
+            }
+
+            appendLog("Found ${photos.size} image(s). Preparing local MobileCLIP2-S0...")
+            emit(OrganizerProgress.Scanning(photos.size))
+
+            val modelFiles = modelMgr.ensureModelsDownloaded { dl ->
+                val pct = if (dl.totalBytes > 0L) ((dl.downloadedBytes * 100L) / dl.totalBytes).toInt().coerceIn(0, 100) else 0
+                val mbDone = dl.downloadedBytes / (1024.0 * 1024.0)
+                val mbTotal = dl.totalBytes / (1024.0 * 1024.0)
+                emit(
+                    OrganizerProgress.Processing(
+                        processedCount = 0,
+                        totalCount = photos.size,
+                        currentBatch = dl.fileIndex + 1,
+                        totalBatches = dl.totalFiles,
+                        activeModel = LOCAL_MODEL_LABEL,
+                        statusMessage = "Downloading ${dl.fileName}: %.1f / %.1f MB ($pct%%)".format(mbDone, mbTotal),
+                        categoryCounts = emptyMap(),
+                        logs = runLogs.toList(),
+                        percentOverride = pct
+                    )
+                )
+            }.getOrElse { err ->
+                val msg = "Model download failed: ${err.message ?: "Network error"}"
+                appendLog("ERROR: $msg")
+                emit(OrganizerProgress.Error(msg, runLogs.toList()))
+                return@flow
+            }
+
+            appendLog("MobileCLIP2-S0 ready. Encoding category prompts...")
+            emit(
+                OrganizerProgress.Processing(
+                    processedCount = 0,
+                    totalCount = photos.size,
+                    currentBatch = 1,
+                    totalBatches = 1,
+                    activeModel = LOCAL_MODEL_LABEL,
+                    statusMessage = "Loading MobileCLIP2-S0 ONNX sessions...",
+                    categoryCounts = emptyMap(),
+                    logs = runLogs.toList(),
+                    percentOverride = 0
+                )
+            )
+
+            val categoryCounts = linkedMapOf<String, Int>()
+            val records = mutableListOf<OrganizedFileRecord>()
+            val createdFolderNames = linkedSetOf<String>()
+            val failureSamples = mutableListOf<String>()
+            val dirCache = mutableMapOf<String, Pair<DocumentFile, Boolean>>()
+            var processedCount = 0
+            var succeeded = 0
+            var failed = 0
+
+            LocalVisionLanguageEngine(modelFiles).use { vlm ->
+                val concepts = if (mode == CategorizationMode.CUSTOM) {
+                    customConcepts
+                } else {
+                    LocalCategorizationPlanner.DEFAULT_GALLERY_CONCEPTS
+                }
+
+                // Single/chunked batched text encoding with 3-prompt ensembling
+                val promptsPerConcept = concepts.map { LocalCategorizationPlanner.buildEnsemblePrompts(it) }
+                val flatConceptPrompts = promptsPerConcept.flatten()
+                val flatConceptEmbeddings = ArrayList<FloatArray>(flatConceptPrompts.size)
+                for (promptChunk in flatConceptPrompts.chunked(64)) {
+                    flatConceptEmbeddings.addAll(vlm.encodeTextsBatch(promptChunk))
+                }
+
+                val conceptEmbeddings = ArrayList<Pair<String, FloatArray>>(concepts.size)
+                var offset = 0
+                for (i in concepts.indices) {
+                    val count = promptsPerConcept[i].size
+                    val avg = LocalCategorizationPlanner.averageAndNormalize(
+                        flatConceptEmbeddings.subList(offset, offset + count)
+                    )
+                    conceptEmbeddings.add(concepts[i].folderName to avg)
+                    offset += count
+                }
+
+                val negativeEmbeddings = if (mode == CategorizationMode.CUSTOM) {
+                    vlm.encodeTextsBatch(LocalCategorizationPlanner.NEGATIVE_ANCHOR_PROMPTS)
+                } else {
+                    emptyList()
+                }
+
+                val batchSize = LOCAL_VISION_BATCH_SIZE
+                val batches = photos.chunked(batchSize)
+                val totalBatches = batches.size
+                appendLog("Encoded ${concepts.size} category prompt ensembles. Running pipelined inference over $totalBatches batch(es)...")
+
+                val startNs = System.nanoTime()
+
+                coroutineScope {
+                    fun preprocessBatchAsync(batch: List<GalleryPhoto>): Deferred<List<Pair<GalleryPhoto, FloatArray?>>> =
+                        async(Dispatchers.IO) {
+                            batch.map { photo ->
+                                async(Dispatchers.IO) {
+                                    photo to vlm.preprocessImageToPixels(photo.uri, repository::openInputStream)
+                                }
+                            }.awaitAll()
+                        }
+
+                    var currentPreprocessDeferred: Deferred<List<Pair<GalleryPhoto, FloatArray?>>>? =
+                        if (batches.isNotEmpty()) preprocessBatchAsync(batches[0]) else null
+
+                    for (batchIndex in batches.indices) {
+                        currentCoroutineContext().ensureActive()
+                        val currentBatchNumber = batchIndex + 1
+
+                        val preprocessedBatch = currentPreprocessDeferred!!.await()
+                        currentPreprocessDeferred = if (batchIndex + 1 < batches.size) {
+                            preprocessBatchAsync(batches[batchIndex + 1])
+                        } else {
+                            null
+                        }
+
+                        val validPhotos = mutableListOf<GalleryPhoto>()
+                        val validPixels = mutableListOf<FloatArray>()
+
+                        for ((photo, pixels) in preprocessedBatch) {
+                            if (pixels != null) {
+                                validPhotos.add(photo)
+                                validPixels.add(pixels)
+                            } else {
+                                failed++
+                                processedCount++
+                                appendLog("ERROR: ${photo.displayName}: Unable to decode image")
+                                if (failureSamples.size < 5) {
+                                    failureSamples.add("${photo.displayName}: Unable to decode image")
+                                }
+                            }
+                        }
+
+                        if (validPixels.isNotEmpty()) {
+                            val embeddings = vlm.encodePreprocessedBatch(validPixels)
+                            val assignedCategories = if (mode == CategorizationMode.CUSTOM) {
+                                embeddings.map { emb ->
+                                    LocalCategorizationPlanner.assignCustomCategory(
+                                        imageEmbedding = emb,
+                                        conceptEmbeddings = conceptEmbeddings,
+                                        negativeEmbeddings = negativeEmbeddings
+                                    )
+                                }
+                            } else {
+                                LocalCategorizationPlanner.assignAutoCategories(
+                                    imageEmbeddings = embeddings,
+                                    conceptEmbeddings = conceptEmbeddings
+                                )
+                            }
+
+                            for (i in validPhotos.indices) {
+                                currentCoroutineContext().ensureActive()
+                                val photo = validPhotos[i]
+                                val category = assignedCategories[i]
+
+                                val copyOutcome = repository.copyPhotoToCategory(
+                                    outputTreeUri = outputTreeUri,
+                                    categoryName = category,
+                                    photo = photo,
+                                    dirCache = dirCache
+                                )
+                                val copyResult = copyOutcome.getOrNull()
+
+                                val stepMessage: String
+                                if (copyResult != null) {
+                                    records.add(
+                                        OrganizedFileRecord(
+                                            sourceUri = photo.uri.toString(),
+                                            targetUri = copyResult.targetUri.toString(),
+                                            fileName = copyResult.finalFileName,
+                                            category = category
+                                        )
+                                    )
+                                    copyResult.createdFolderUri?.let { createdFolderNames.add(category) }
+                                    succeeded++
+                                    categoryCounts[category] = (categoryCounts[category] ?: 0) + 1
+                                    stepMessage = "Organized ${photo.displayName} -> $category"
+                                } else {
+                                    failed++
+                                    val err = copyOutcome.exceptionOrNull()?.message ?: "Copy failed"
+                                    appendLog("ERROR: ${photo.displayName} -> $category: $err")
+                                    if (failureSamples.size < 5) {
+                                        failureSamples.add("${photo.displayName}: $err")
+                                    }
+                                    stepMessage = "Failed ${photo.displayName}: $err"
+                                }
+                                processedCount++
+
+                                emit(
+                                    OrganizerProgress.Processing(
+                                        processedCount = processedCount,
+                                        totalCount = photos.size,
+                                        currentBatch = currentBatchNumber,
+                                        totalBatches = totalBatches,
+                                        activeModel = LOCAL_MODEL_LABEL,
+                                        statusMessage = stepMessage,
+                                        categoryCounts = categoryCounts.toMap(),
+                                        logs = runLogs.toList()
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
+                appendLog("Completed ${photos.size} photos locally in %.2fs.".format(elapsedSec))
+            }
+
+            emit(
+                OrganizerProgress.ReadyForReview(
+                    RunSummary(
+                        totalProcessed = processedCount,
+                        succeeded = succeeded,
+                        failed = failed,
+                        categoryCounts = categoryCounts.toMap(),
+                        records = records.toList(),
+                        outputTreeUri = outputTreeUri.toString(),
+                        createdFolderNames = createdFolderNames.toList(),
+                        activeModelUsed = LOCAL_MODEL_LABEL,
+                        failureSamples = failureSamples.toList(),
+                        logs = runLogs.toList()
+                    )
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message ?: "Unexpected error"
+            appendLog("ERROR: $msg")
+            emit(OrganizerProgress.Error(msg, runLogs.toList()))
+        }
+    }.flowOn(Dispatchers.IO)
+
     suspend fun acceptAndDeleteOriginals(summary: RunSummary): Int = withContext(Dispatchers.IO) {
         var deletedCount = 0
         for (record in summary.records) {
@@ -494,5 +778,10 @@ class OrganizerEngine(
             repository.deleteEmptyDirectoryIfPossible(outputTree, folderName)
         }
         deletedCount
+    }
+
+    private companion object {
+        const val LOCAL_MODEL_LABEL = "MobileCLIP2-S0 (Local)"
+        const val LOCAL_VISION_BATCH_SIZE = 6
     }
 }

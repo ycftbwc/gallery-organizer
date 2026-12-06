@@ -15,6 +15,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -25,20 +27,47 @@ import java.util.concurrent.TimeUnit
 class RateLimiter(
     private val minIntervalMs: Long = 2200L,
     private val clock: () -> Long = { System.currentTimeMillis() },
-    private val sleeper: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) }
+    private val sleeper: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+    private val adaptive: Boolean = false
 ) {
     private val mutex = Mutex()
     private var lastRequestTimeMs: Long = 0L
+    @Volatile
+    private var currentIntervalMs: Long = minIntervalMs
+    private var consecutiveSuccesses: Int = 0
 
     suspend fun acquire() {
         mutex.withLock {
+            val intervalMs = if (adaptive) currentIntervalMs else minIntervalMs
             val now = clock()
             val elapsed = now - lastRequestTimeMs
-            if (lastRequestTimeMs > 0L && elapsed < minIntervalMs) {
-                val waitMs = minIntervalMs - elapsed
+            if (lastRequestTimeMs > 0L && elapsed < intervalMs) {
+                val waitMs = intervalMs - elapsed
                 sleeper(waitMs)
             }
             lastRequestTimeMs = clock()
+        }
+    }
+
+    fun currentIntervalMs(): Long = currentIntervalMs
+
+    fun recordRateLimit(retryAfterSeconds: Long? = null) {
+        if (!adaptive) return
+        consecutiveSuccesses = 0
+        val retryMs = if (retryAfterSeconds != null && retryAfterSeconds > 0L) {
+            (retryAfterSeconds * 1000L).coerceAtMost(8000L)
+        } else {
+            0L
+        }
+        currentIntervalMs = maxOf(currentIntervalMs * 2L, 2200L, retryMs).coerceAtMost(8000L)
+    }
+
+    fun recordSuccess() {
+        if (!adaptive) return
+        consecutiveSuccesses++
+        if (consecutiveSuccesses >= 3 && currentIntervalMs > minIntervalMs) {
+            currentIntervalMs = (currentIntervalMs * 3L / 4L).coerceAtLeast(minIntervalMs)
+            consecutiveSuccesses = 0
         }
     }
 
@@ -56,6 +85,49 @@ object GeminiPromptBuilder {
     private val lenientJson = Json {
         ignoreUnknownKeys = true
         isLenient = true
+    }
+
+    private val RESPONSE_SCHEMA_JSON: JsonObject = buildJsonObject {
+        put("type", "OBJECT")
+        put("properties", buildJsonObject {
+            put("results", buildJsonObject {
+                put("type", "ARRAY")
+                put("items", buildJsonObject {
+                    put("type", "OBJECT")
+                    put("properties", buildJsonObject {
+                        put("index", buildJsonObject {
+                            put("type", "INTEGER")
+                        })
+                        put("category", buildJsonObject {
+                            put("type", "STRING")
+                        })
+                        put("summary", buildJsonObject {
+                            put("type", "STRING")
+                        })
+                    })
+                    put("required", JsonArray(listOf(JsonPrimitive("index"), JsonPrimitive("category"))))
+                })
+            })
+        })
+        put("required", JsonArray(listOf(JsonPrimitive("results"))))
+    }
+
+    private val CONSOLIDATION_SCHEMA_JSON: JsonObject = buildJsonObject {
+        put("type", "OBJECT")
+        put("properties", buildJsonObject {
+            put("mappings", buildJsonObject {
+                put("type", "ARRAY")
+                put("items", buildJsonObject {
+                    put("type", "OBJECT")
+                    put("properties", buildJsonObject {
+                        put("from", buildJsonObject { put("type", "STRING") })
+                        put("to", buildJsonObject { put("type", "STRING") })
+                    })
+                    put("required", JsonArray(listOf(JsonPrimitive("from"), JsonPrimitive("to"))))
+                })
+            })
+        })
+        put("required", JsonArray(listOf(JsonPrimitive("mappings"))))
     }
 
     fun buildPrompt(
@@ -112,31 +184,6 @@ object GeminiPromptBuilder {
             }
         }
 
-        val responseSchema = buildJsonObject {
-            put("type", "OBJECT")
-            put("properties", buildJsonObject {
-                put("results", buildJsonObject {
-                    put("type", "ARRAY")
-                    put("items", buildJsonObject {
-                        put("type", "OBJECT")
-                        put("properties", buildJsonObject {
-                            put("index", buildJsonObject {
-                                put("type", "INTEGER")
-                            })
-                            put("category", buildJsonObject {
-                                put("type", "STRING")
-                            })
-                            put("summary", buildJsonObject {
-                                put("type", "STRING")
-                            })
-                        })
-                        put("required", JsonArray(listOf(JsonPrimitive("index"), JsonPrimitive("category"))))
-                    })
-                })
-            })
-            put("required", JsonArray(listOf(JsonPrimitive("results"))))
-        }
-
         val root = buildJsonObject {
             put("contents", buildJsonArray {
                 add(buildJsonObject {
@@ -147,7 +194,7 @@ object GeminiPromptBuilder {
             put("generationConfig", buildJsonObject {
                 put("temperature", 0.1)
                 put("responseMimeType", "application/json")
-                put("responseSchema", responseSchema)
+                put("responseSchema", RESPONSE_SCHEMA_JSON)
             })
         }
 
@@ -231,24 +278,6 @@ object GeminiPromptBuilder {
             appendLine("Return JSON mapping EVERY initial folder name ('from') to its final folder name ('to').")
         }
 
-        val responseSchema = buildJsonObject {
-            put("type", "OBJECT")
-            put("properties", buildJsonObject {
-                put("mappings", buildJsonObject {
-                    put("type", "ARRAY")
-                    put("items", buildJsonObject {
-                        put("type", "OBJECT")
-                        put("properties", buildJsonObject {
-                            put("from", buildJsonObject { put("type", "STRING") })
-                            put("to", buildJsonObject { put("type", "STRING") })
-                        })
-                        put("required", JsonArray(listOf(JsonPrimitive("from"), JsonPrimitive("to"))))
-                    })
-                })
-            })
-            put("required", JsonArray(listOf(JsonPrimitive("mappings"))))
-        }
-
         val root = buildJsonObject {
             put("contents", buildJsonArray {
                 add(buildJsonObject {
@@ -261,7 +290,7 @@ object GeminiPromptBuilder {
             put("generationConfig", buildJsonObject {
                 put("temperature", 0.1)
                 put("responseMimeType", "application/json")
-                put("responseSchema", responseSchema)
+                put("responseSchema", CONSOLIDATION_SCHEMA_JSON)
             })
         }
         return root.toString()
@@ -330,9 +359,14 @@ data class BatchClassificationResult(
 )
 
 class GeminiApiClient(
-    private val rateLimiter: RateLimiter = RateLimiter()
+    private val rateLimiter: RateLimiter = RateLimiter(minIntervalMs = 600L, adaptive = true)
 ) {
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 8
+            maxRequestsPerHost = 4
+        })
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -365,6 +399,7 @@ class GeminiApiClient(
                 rateLimiter.acquire()
                 try {
                     val responseBody = executeRequest(apiKey, model, requestJson)
+                    rateLimiter.recordSuccess()
                     val parsedDetails = GeminiPromptBuilder.parseCategorizationDetails(
                         rawResponseBody = responseBody,
                         expectedIndices = expectedIndices,
@@ -384,6 +419,7 @@ class GeminiApiClient(
                             break
                         }
                         429, 503 -> {
+                            rateLimiter.recordRateLimit(e.retryAfterSeconds)
                             if (attempt < 2) {
                                 val backoffMs = rateLimiter.computeBackoffMs(attempt, e.retryAfterSeconds)
                                 onStatusUpdate("Rate limited on $model (${e.statusCode}), retrying in ${backoffMs / 1000}s...")
@@ -428,10 +464,12 @@ class GeminiApiClient(
             try {
                 rateLimiter.acquire()
                 val responseBody = executeRequest(apiKey, model, requestJson)
+                rateLimiter.recordSuccess()
                 return GeminiPromptBuilder.parseConsolidationResponse(responseBody, categorySamples.keys)
             } catch (e: GeminiApiException) {
                 if (e.statusCode == 401 || e.statusCode == 403) throw e
                 if (e.statusCode == 429 || e.statusCode == 503) {
+                    rateLimiter.recordRateLimit(e.retryAfterSeconds)
                     val backoffMs = rateLimiter.computeBackoffMs(0, e.retryAfterSeconds)
                     kotlinx.coroutines.delay(backoffMs)
                 }

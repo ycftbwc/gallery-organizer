@@ -594,8 +594,8 @@ private fun ModelAndBatchCard(
                 Slider(
                     value = batchSize.toFloat(),
                     onValueChange = { onBatchSizeChange(it.roundToInt()) },
-                    valueRange = 4f..12f,
-                    steps = 7
+                    valueRange = 4f..20f,
+                    steps = 15
                 )
             }
         }

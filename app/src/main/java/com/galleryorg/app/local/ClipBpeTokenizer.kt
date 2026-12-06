@@ -20,9 +20,15 @@ class ClipBpeTokenizer private constructor(
     private val endTokenId: Long,
 ) {
     private val bpeCache = ConcurrentHashMap<String, List<String>>()
+    private val wordTokenIdsCache = ConcurrentHashMap<String, IntArray>()
+    private val promptCache = ConcurrentHashMap<String, LongArray>()
 
     fun encode(text: String, contextLength: Int = 77): LongArray {
         require(contextLength >= 2) { "contextLength must be at least 2, got $contextLength" }
+
+        if (contextLength == 77) {
+            promptCache[text]?.let { return it.clone() }
+        }
 
         val result = LongArray(contextLength)
         result[0] = startTokenId
@@ -36,26 +42,46 @@ class ClipBpeTokenizer private constructor(
                 if (writeIndex > maxContentTokens) break
                 val rawToken = match.value
 
-                if (rawToken == START_OF_TEXT || rawToken == END_OF_TEXT) {
-                    val specialId = vocab[rawToken]
-                    if (specialId != null) {
-                        result[writeIndex++] = specialId.toLong()
-                        continue
-                    }
+                val cachedIds = wordTokenIdsCache[rawToken]
+                val ids = if (cachedIds != null) {
+                    cachedIds
+                } else {
+                    val computed = computeWordTokenIds(rawToken)
+                    wordTokenIdsCache.putIfAbsent(rawToken, computed)
+                    computed
                 }
 
-                val byteEncoded = encodeBytesToUnicode(rawToken)
-                val bpeTokens = bpe(byteEncoded)
-                for (bpeToken in bpeTokens) {
+                for (id in ids) {
                     if (writeIndex > maxContentTokens) break
-                    val tokenId = vocab[bpeToken] ?: continue
-                    result[writeIndex++] = tokenId.toLong()
+                    result[writeIndex++] = id.toLong()
                 }
             }
         }
 
         result[writeIndex] = endTokenId
+        if (contextLength == 77) {
+            promptCache.putIfAbsent(text, result.clone())
+        }
         return result
+    }
+
+    private fun computeWordTokenIds(rawToken: String): IntArray {
+        if (rawToken == START_OF_TEXT || rawToken == END_OF_TEXT) {
+            val specialId = vocab[rawToken]
+            if (specialId != null) {
+                return intArrayOf(specialId)
+            }
+        }
+
+        val byteEncoded = encodeBytesToUnicode(rawToken)
+        val bpeTokens = bpe(byteEncoded)
+        val ids = IntArray(bpeTokens.size)
+        var count = 0
+        for (bpeToken in bpeTokens) {
+            val tokenId = vocab[bpeToken] ?: continue
+            ids[count++] = tokenId
+        }
+        return if (count == ids.size) ids else ids.copyOf(count)
     }
 
     fun encodeBatch(texts: List<String>, contextLength: Int = 77): LongArray {

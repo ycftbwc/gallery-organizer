@@ -86,8 +86,8 @@ class PreferencesStore(context: Context) {
         private const val KEY_BATCH_SIZE = "batch_size"
         private const val KEY_ENGINE_MODE = "engine_mode"
 
-        private const val DEFAULT_BATCH_SIZE = 10
+        private const val DEFAULT_BATCH_SIZE = 12
         private const val MIN_BATCH_SIZE = 4
-        private const val MAX_BATCH_SIZE = 12
+        private const val MAX_BATCH_SIZE = 20
     }
 }

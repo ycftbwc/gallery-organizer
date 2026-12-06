@@ -143,17 +143,67 @@ object LocalCategorizationPlanner {
         return sum
     }
 
+    fun dotProduct(a: FloatArray, b: FloatArray): Float {
+        if (a.isEmpty() || a.size != b.size) return 0f
+        val n = a.size
+        var s0 = 0f
+        var s1 = 0f
+        var s2 = 0f
+        var s3 = 0f
+        var i = 0
+        val limit = n - 3
+        while (i < limit) {
+            s0 += a[i] * b[i]
+            s1 += a[i + 1] * b[i + 1]
+            s2 += a[i + 2] * b[i + 2]
+            s3 += a[i + 3] * b[i + 3]
+            i += 4
+        }
+        var sum = (s0 + s1) + (s2 + s3)
+        while (i < n) {
+            sum += a[i] * b[i]
+            i++
+        }
+        return sum
+    }
+
     fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
         if (a.isEmpty() || a.size != b.size) return 0f
-        var dot = 0f
-        var normA = 0f
-        var normB = 0f
-        for (i in a.indices) {
+        val n = a.size
+        var d0 = 0f
+        var d1 = 0f
+        var d2 = 0f
+        var d3 = 0f
+        var na0 = 0f
+        var na1 = 0f
+        var na2 = 0f
+        var na3 = 0f
+        var nb0 = 0f
+        var nb1 = 0f
+        var nb2 = 0f
+        var nb3 = 0f
+        var i = 0
+        val limit = n - 3
+        while (i < limit) {
+            val a0 = a[i]; val b0 = b[i]
+            val a1 = a[i + 1]; val b1 = b[i + 1]
+            val a2 = a[i + 2]; val b2 = b[i + 2]
+            val a3 = a[i + 3]; val b3 = b[i + 3]
+            d0 += a0 * b0; d1 += a1 * b1; d2 += a2 * b2; d3 += a3 * b3
+            na0 += a0 * a0; na1 += a1 * a1; na2 += a2 * a2; na3 += a3 * a3
+            nb0 += b0 * b0; nb1 += b1 * b1; nb2 += b2 * b2; nb3 += b3 * b3
+            i += 4
+        }
+        var dot = (d0 + d1) + (d2 + d3)
+        var normA = (na0 + na1) + (na2 + na3)
+        var normB = (nb0 + nb1) + (nb2 + nb3)
+        while (i < n) {
             val va = a[i]
             val vb = b[i]
             dot += va * vb
             normA += va * va
             normB += vb * vb
+            i++
         }
         val denom = sqrt(normA) * sqrt(normB)
         return if (denom > 1e-12f) dot / denom else 0f
@@ -221,6 +271,78 @@ object LocalCategorizationPlanner {
                     CategorySanitizer.UNCATEGORIZED_CATEGORY
                 }
             }
+        }
+    }
+
+    fun assignCustomCategoryFast(
+        imageEmbedding: FloatArray,
+        conceptEmbeddings: List<Pair<String, FloatArray>>,
+        negativeEmbeddings: List<FloatArray>,
+        minSimilarity: Float = 0.19f
+    ): String {
+        if (conceptEmbeddings.isEmpty() || imageEmbedding.isEmpty()) {
+            return CategorySanitizer.OTHER_CATEGORY
+        }
+
+        var bestFolder = CategorySanitizer.OTHER_CATEGORY
+        var bestScore = Float.NEGATIVE_INFINITY
+        for ((folder, emb) in conceptEmbeddings) {
+            val score = dotProduct(imageEmbedding, emb)
+            if (score > bestScore) {
+                bestScore = score
+                bestFolder = folder
+            }
+        }
+
+        var bestNegativeScore = Float.NEGATIVE_INFINITY
+        for (negEmb in negativeEmbeddings) {
+            val score = dotProduct(imageEmbedding, negEmb)
+            if (score > bestNegativeScore) {
+                bestNegativeScore = score
+            }
+        }
+
+        val passesThreshold = bestScore >= minSimilarity
+        val beatsNegative = negativeEmbeddings.isEmpty() || bestScore >= bestNegativeScore - 0.01f
+
+        return if (passesThreshold && beatsNegative) {
+            bestFolder
+        } else {
+            CategorySanitizer.OTHER_CATEGORY
+        }
+    }
+
+    fun assignAutoCategoryFast(
+        imageEmbedding: FloatArray?,
+        conceptEmbeddings: List<Pair<String, FloatArray>>,
+        minSimilarity: Float = 0.17f
+    ): String {
+        if (imageEmbedding == null || imageEmbedding.isEmpty() || conceptEmbeddings.isEmpty()) {
+            return CategorySanitizer.UNCATEGORIZED_CATEGORY
+        }
+        var bestFolder = CategorySanitizer.UNCATEGORIZED_CATEGORY
+        var bestScore = Float.NEGATIVE_INFINITY
+        for ((folder, conceptEmb) in conceptEmbeddings) {
+            val score = dotProduct(imageEmbedding, conceptEmb)
+            if (score > bestScore) {
+                bestScore = score
+                bestFolder = folder
+            }
+        }
+        return if (bestScore >= minSimilarity) {
+            bestFolder
+        } else {
+            CategorySanitizer.UNCATEGORIZED_CATEGORY
+        }
+    }
+
+    fun assignAutoCategoriesFast(
+        imageEmbeddings: List<FloatArray?>,
+        conceptEmbeddings: List<Pair<String, FloatArray>>,
+        minSimilarity: Float = 0.17f
+    ): List<String> {
+        return imageEmbeddings.map { emb ->
+            assignAutoCategoryFast(emb, conceptEmbeddings, minSimilarity)
         }
     }
 }

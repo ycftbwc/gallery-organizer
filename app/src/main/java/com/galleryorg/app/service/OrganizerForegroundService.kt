@@ -37,6 +37,32 @@ class OrganizerForegroundService : Service() {
     private var lastPercent: Int = -1
     private var lastPhaseTag: String = ""
 
+    private val notificationManager by lazy {
+        getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    }
+
+    private val openAppPendingIntent by lazy {
+        PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private val cancelPendingIntent by lazy {
+        PendingIntent.getService(
+            this,
+            1,
+            Intent(this, OrganizerForegroundService::class.java).apply {
+                action = ACTION_CANCEL
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -179,7 +205,7 @@ class OrganizerForegroundService : Service() {
                             text = text,
                             percent = pct,
                             indeterminate = false,
-                            force = (pct != lastPercent) || (lastPhaseTag != "proc")
+                            force = (lastPhaseTag != "proc") || (pct == 100)
                         )
                     }
 
@@ -244,8 +270,7 @@ class OrganizerForegroundService : Service() {
         lastPhaseTag = phaseTag
 
         if (!canPostNotifications()) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(
+        notificationManager.notify(
             PROGRESS_NOTIFICATION_ID,
             buildProgressNotification(title, text, percent, indeterminate)
         )
@@ -253,26 +278,16 @@ class OrganizerForegroundService : Service() {
 
     private fun postResultNotification(title: String, text: String) {
         if (!canPostNotifications()) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         val notification = NotificationCompat.Builder(this, CHANNEL_COMPLETE_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setContentIntent(openIntent)
+            .setContentIntent(openAppPendingIntent)
             .setAutoCancel(true)
             .build()
 
-        nm.notify(COMPLETE_NOTIFICATION_ID, notification)
+        notificationManager.notify(COMPLETE_NOTIFICATION_ID, notification)
     }
 
     private fun promoteToForeground(notification: Notification) {
@@ -290,24 +305,6 @@ class OrganizerForegroundService : Service() {
         percent: Int,
         indeterminate: Boolean
     ): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val cancelIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, OrganizerForegroundService::class.java).apply {
-                action = ACTION_CANCEL
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         return NotificationCompat.Builder(this, CHANNEL_PROGRESS_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
@@ -316,14 +313,13 @@ class OrganizerForegroundService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setProgress(100, percent.coerceIn(0, 100), indeterminate)
-            .setContentIntent(openIntent)
-            .addAction(0, "Cancel", cancelIntent)
+            .setContentIntent(openAppPendingIntent)
+            .addAction(0, "Cancel", cancelPendingIntent)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
 
     private fun ensureNotificationChannels() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val progressChannel = NotificationChannel(
             CHANNEL_PROGRESS_ID,
             "Organizing Progress",
@@ -339,8 +335,8 @@ class OrganizerForegroundService : Service() {
         ).apply {
             description = "Alerts when background photo organizing finishes or encounters an error"
         }
-        nm.createNotificationChannel(progressChannel)
-        nm.createNotificationChannel(completeChannel)
+        notificationManager.createNotificationChannel(progressChannel)
+        notificationManager.createNotificationChannel(completeChannel)
     }
 
     private fun canPostNotifications(): Boolean {

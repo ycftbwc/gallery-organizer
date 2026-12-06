@@ -21,13 +21,21 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class OrganizerEngine(
     private val repository: SafGalleryRepository,
@@ -45,21 +53,15 @@ class OrganizerEngine(
         userCriteria: String,
         batchSize: Int = 10
     ): Flow<OrganizerProgress> = channelFlow {
-        val runLogs = ArrayDeque<String>()
-        fun appendLog(entry: String) {
-            if (runLogs.size >= 120) {
-                runLogs.removeFirst()
-            }
-            runLogs.addLast(entry)
-        }
+        val logger = ThreadSafeRunLogger()
 
         try {
             send(OrganizerProgress.Scanning(0))
 
             repository.verifyOutputDirectoryWritable(outputTreeUri).onFailure { err ->
                 val msg = err.message ?: "Output directory is not writable."
-                appendLog("ERROR: $msg")
-                send(OrganizerProgress.Error(msg, runLogs.toList()))
+                logger.append("ERROR: $msg")
+                send(OrganizerProgress.Error(msg, logger.snapshot()))
                 return@channelFlow
             }
 
@@ -69,85 +71,86 @@ class OrganizerEngine(
                 return@channelFlow
             }
 
-            appendLog("Found ${photos.size} image(s) in input folder.")
+            logger.append("Found ${photos.size} image(s) in input folder.")
             send(OrganizerProgress.Scanning(photos.size))
 
-            val effectiveBatchSize = batchSize.coerceIn(1, 12)
+            val effectiveBatchSize = batchSize.coerceIn(1, 20)
             val batches = photos.chunked(effectiveBatchSize)
             val totalBatches = batches.size
 
-            val discoveredCategories = linkedSetOf<String>()
-            val categoryCounts = linkedMapOf<String, Int>()
-            val records = mutableListOf<OrganizedFileRecord>()
-            val createdFolderNames = linkedSetOf<String>()
-            val failureSamples = mutableListOf<String>()
-            val dirCache = mutableMapOf<String, Pair<DocumentFile, Boolean>>()
+            val discoveredCategories = ConcurrentHashMap.newKeySet<String>()
+            val categoryCounts = ConcurrentHashMap<String, Int>()
+            val records = ConcurrentLinkedQueue<OrganizedFileRecord>()
+            val createdFolderNames = ConcurrentHashMap.newKeySet<String>()
+            val failureSamples = ConcurrentLinkedQueue<String>()
+            val dirCache = ConcurrentHashMap<String, Pair<DocumentFile, Boolean>>()
+            val filenameCache = ConcurrentHashMap<String, MutableSet<String>>()
+            val copiedFilePaths = ConcurrentLinkedQueue<String>()
 
-            var processedCount = 0
-            var succeeded = 0
-            var failed = 0
+            val processedCount = AtomicInteger(0)
+            val succeeded = AtomicInteger(0)
+            val failed = AtomicInteger(0)
+            val lastProgressSentMs = AtomicLong(0L)
             var activeModel = preferredModel
 
-            if (mode == CategorizationMode.AUTO) {
-                data class ClassifiedPhoto(
-                    val photo: GalleryPhoto,
-                    val initialCategory: String,
-                    val summary: String
-                )
-
-                val classifiedPhotos = mutableListOf<ClassifiedPhoto>()
-                val categorySamples = linkedMapOf<String, MutableList<String>>()
-                var analyzedCount = 0
-
-                for ((batchIndex, batch) in batches.withIndex()) {
-                    currentCoroutineContext().ensureActive()
-                    val currentBatchNumber = batchIndex + 1
-
-                    appendLog("Batch $currentBatchNumber/$totalBatches: encoding ${batch.size} image(s)...")
+            suspend fun maybeSendProgress(
+                currentBatch: Int,
+                statusMessage: String,
+                percentOverride: Int? = null,
+                force: Boolean = false
+            ) {
+                val done = processedCount.get()
+                val now = System.currentTimeMillis()
+                val prev = lastProgressSentMs.get()
+                if (force || done == photos.size || (now - prev >= 80L && lastProgressSentMs.compareAndSet(prev, now))) {
+                    if (done == photos.size || force) {
+                        lastProgressSentMs.set(now)
+                    }
                     send(
                         OrganizerProgress.Processing(
-                            processedCount = analyzedCount,
+                            processedCount = done,
                             totalCount = photos.size,
-                            currentBatch = currentBatchNumber,
+                            currentBatch = currentBatch,
                             totalBatches = totalBatches,
                             activeModel = activeModel,
-                            statusMessage = "Encoding batch $currentBatchNumber of $totalBatches...",
+                            statusMessage = statusMessage,
                             categoryCounts = categoryCounts.toMap(),
-                            logs = runLogs.toList(),
-                            percentOverride = ((analyzedCount * 65) / photos.size).coerceIn(0, 65)
+                            logs = logger.snapshot(),
+                            percentOverride = percentOverride
                         )
                     )
+                }
+            }
 
-                    val encodedImages = mutableListOf<EncodedImage>()
-                    val photoByIndex = mutableMapOf<Int, GalleryPhoto>()
-
-                    for ((indexInBatch, photo) in batch.withIndex()) {
-                        currentCoroutineContext().ensureActive()
-                        val encodeResult = imageProcessor.encodeImageForGemini(photo.uri)
-                        val base64 = encodeResult.getOrNull()
-                        if (base64 != null) {
-                            encodedImages.add(
-                                EncodedImage(
-                                    index = indexInBatch,
-                                    sourceUri = photo.uri.toString(),
-                                    displayName = photo.displayName,
-                                    base64Jpeg = base64
-                                )
-                            )
-                            photoByIndex[indexInBatch] = photo
-                        } else {
-                            failed++
-                            analyzedCount++
-                            processedCount++
-                            val err = encodeResult.exceptionOrNull()?.message ?: "Image decode failed"
-                            appendLog("ERROR: ${photo.displayName}: $err")
-                            if (failureSamples.size < 5) {
-                                failureSamples.add("${photo.displayName}: $err")
+            coroutineScope {
+                fun encodeBatchAsync(batch: List<GalleryPhoto>): Deferred<List<Triple<Int, GalleryPhoto, Result<String>>>> =
+                    async(Dispatchers.IO) {
+                        batch.mapIndexed { idx, photo ->
+                            async(Dispatchers.IO) {
+                                Triple(idx, photo, imageProcessor.encodeImageForGemini(photo.uri))
                             }
-                        }
+                        }.awaitAll()
                     }
 
-                    if (encodedImages.isNotEmpty()) {
+                var nextEncodedDeferred: Deferred<List<Triple<Int, GalleryPhoto, Result<String>>>>? =
+                    if (batches.isNotEmpty()) encodeBatchAsync(batches[0]) else null
+
+                if (mode == CategorizationMode.AUTO) {
+                    data class ClassifiedPhoto(
+                        val photo: GalleryPhoto,
+                        val initialCategory: String,
+                        val summary: String
+                    )
+
+                    val classifiedPhotos = mutableListOf<ClassifiedPhoto>()
+                    val categorySamples = linkedMapOf<String, MutableList<String>>()
+                    var analyzedCount = 0
+
+                    for ((batchIndex, batch) in batches.withIndex()) {
+                        currentCoroutineContext().ensureActive()
+                        val currentBatchNumber = batchIndex + 1
+
+                        logger.append("Batch $currentBatchNumber/$totalBatches: encoding ${batch.size} image(s)...")
                         send(
                             OrganizerProgress.Processing(
                                 processedCount = analyzedCount,
@@ -155,315 +158,362 @@ class OrganizerEngine(
                                 currentBatch = currentBatchNumber,
                                 totalBatches = totalBatches,
                                 activeModel = activeModel,
-                                statusMessage = "Analyzing batch $currentBatchNumber of $totalBatches with Gemini...",
+                                statusMessage = "Encoding batch $currentBatchNumber of $totalBatches...",
                                 categoryCounts = categoryCounts.toMap(),
-                                logs = runLogs.toList(),
+                                logs = logger.snapshot(),
                                 percentOverride = ((analyzedCount * 65) / photos.size).coerceIn(0, 65)
                             )
                         )
 
-                        val classification = geminiApiClient.classifyBatch(
-                            apiKey = apiKey,
-                            preferredModel = activeModel,
-                            mode = mode,
-                            userCriteria = userCriteria,
-                            existingCategories = discoveredCategories.toSet(),
-                            images = encodedImages,
-                            onStatusUpdate = { statusMsg ->
-                                appendLog(statusMsg)
-                                send(
-                                    OrganizerProgress.Processing(
-                                        processedCount = analyzedCount,
-                                        totalCount = photos.size,
-                                        currentBatch = currentBatchNumber,
-                                        totalBatches = totalBatches,
-                                        activeModel = activeModel,
-                                        statusMessage = statusMsg,
-                                        categoryCounts = categoryCounts.toMap(),
-                                        logs = runLogs.toList(),
-                                        percentOverride = ((analyzedCount * 65) / photos.size).coerceIn(0, 65)
-                                    )
-                                )
-                            }
-                        )
-
-                        activeModel = classification.modelUsed
-
-                        for (encoded in encodedImages) {
-                            val photo = photoByIndex[encoded.index] ?: continue
-                            val rawCategory = classification.categoriesByIndex[encoded.index]
-                            val sanitizedCategory = CategorySanitizer.sanitizeFolderName(
-                                raw = rawCategory.orEmpty(),
-                                fallback = CategorySanitizer.UNCATEGORIZED_CATEGORY
-                            )
-                            val summary = classification.summariesByIndex[encoded.index].orEmpty()
-                            discoveredCategories.add(sanitizedCategory)
-                            categorySamples.getOrPut(sanitizedCategory) { mutableListOf() }.add(summary)
-                            classifiedPhotos.add(ClassifiedPhoto(photo, sanitizedCategory, summary))
-                            analyzedCount++
-                        }
-                        appendLog("Batch $currentBatchNumber/$totalBatches analyzed (${encodedImages.size} photos).")
-                    }
-                }
-
-                val categoryMapping: Map<String, String> = if (totalBatches > 1 && categorySamples.size > 1) {
-                    send(
-                        OrganizerProgress.Processing(
-                            processedCount = analyzedCount,
-                            totalCount = photos.size,
-                            currentBatch = totalBatches,
-                            totalBatches = totalBatches,
-                            activeModel = activeModel,
-                            statusMessage = "Refining categories across your gallery...",
-                            categoryCounts = emptyMap(),
-                            logs = runLogs.toList(),
-                            percentOverride = 70
-                        )
-                    )
-                    runCatching {
-                        geminiApiClient.consolidateAutoCategories(
-                            apiKey = apiKey,
-                            preferredModel = activeModel,
-                            categorySamples = categorySamples,
-                            onStatusUpdate = { msg -> appendLog(msg) }
-                        )
-                    }.getOrElse { err ->
-                        appendLog("Category refinement skipped (${err.message ?: "error"}); using batch categories.")
-                        categorySamples.keys.associateWith { it }
-                    }
-                } else {
-                    categorySamples.keys.associateWith { it }
-                }
-
-                val mergedCount = categoryMapping.count { (k, v) -> k != v }
-                if (mergedCount > 0) {
-                    appendLog("Unified $mergedCount folder name(s) across gallery.")
-                }
-
-                var copiedDone = 0
-                val totalToCopy = classifiedPhotos.size.coerceAtLeast(1)
-                for (item in classifiedPhotos) {
-                    currentCoroutineContext().ensureActive()
-                    val finalCategory = CategorySanitizer.sanitizeFolderName(
-                        raw = categoryMapping[item.initialCategory] ?: item.initialCategory,
-                        fallback = CategorySanitizer.UNCATEGORIZED_CATEGORY
-                    )
-
-                    val copyOutcome = repository.copyPhotoToCategory(
-                        outputTreeUri = outputTreeUri,
-                        categoryName = finalCategory,
-                        photo = item.photo,
-                        dirCache = dirCache
-                    )
-                    val copyResult = copyOutcome.getOrNull()
-
-                    val stepMessage: String
-                    if (copyResult != null) {
-                        records.add(
-                            OrganizedFileRecord(
-                                sourceUri = item.photo.uri.toString(),
-                                targetUri = copyResult.targetUri.toString(),
-                                fileName = copyResult.finalFileName,
-                                category = finalCategory
-                            )
-                        )
-                        copyResult.createdFolderUri?.let { createdFolderNames.add(finalCategory) }
-                        succeeded++
-                        categoryCounts[finalCategory] = (categoryCounts[finalCategory] ?: 0) + 1
-                        stepMessage = "Organized ${item.photo.displayName} -> $finalCategory"
-                    } else {
-                        failed++
-                        val err = copyOutcome.exceptionOrNull()?.message ?: "Copy failed"
-                        appendLog("ERROR: ${item.photo.displayName} -> $finalCategory: $err")
-                        if (failureSamples.size < 5) {
-                            failureSamples.add("${item.photo.displayName}: $err")
-                        }
-                        stepMessage = "Failed ${item.photo.displayName}: $err"
-                    }
-                    copiedDone++
-                    processedCount++
-
-                    send(
-                        OrganizerProgress.Processing(
-                            processedCount = processedCount,
-                            totalCount = photos.size,
-                            currentBatch = totalBatches,
-                            totalBatches = totalBatches,
-                            activeModel = activeModel,
-                            statusMessage = stepMessage,
-                            categoryCounts = categoryCounts.toMap(),
-                            logs = runLogs.toList(),
-                            percentOverride = 70 + ((copiedDone * 30) / totalToCopy).coerceIn(0, 30)
-                        )
-                    )
-                }
-            } else {
-                for ((batchIndex, batch) in batches.withIndex()) {
-                    currentCoroutineContext().ensureActive()
-                    val currentBatchNumber = batchIndex + 1
-
-                    appendLog("Batch $currentBatchNumber/$totalBatches: encoding ${batch.size} image(s)...")
-                    send(
-                        OrganizerProgress.Processing(
-                            processedCount = processedCount,
-                            totalCount = photos.size,
-                            currentBatch = currentBatchNumber,
-                            totalBatches = totalBatches,
-                            activeModel = activeModel,
-                            statusMessage = "Encoding batch $currentBatchNumber of $totalBatches...",
-                            categoryCounts = categoryCounts.toMap(),
-                            logs = runLogs.toList()
-                        )
-                    )
-
-                    val encodedImages = mutableListOf<EncodedImage>()
-                    val photoByIndex = mutableMapOf<Int, GalleryPhoto>()
-
-                    for ((indexInBatch, photo) in batch.withIndex()) {
-                        currentCoroutineContext().ensureActive()
-                        val encodeResult = imageProcessor.encodeImageForGemini(photo.uri)
-                        val base64 = encodeResult.getOrNull()
-                        if (base64 != null) {
-                            encodedImages.add(
-                                EncodedImage(
-                                    index = indexInBatch,
-                                    sourceUri = photo.uri.toString(),
-                                    displayName = photo.displayName,
-                                    base64Jpeg = base64
-                                )
-                            )
-                            photoByIndex[indexInBatch] = photo
+                        val encodedResults = nextEncodedDeferred!!.await()
+                        nextEncodedDeferred = if (batchIndex + 1 < batches.size) {
+                            encodeBatchAsync(batches[batchIndex + 1])
                         } else {
-                            failed++
-                            processedCount++
-                            val err = encodeResult.exceptionOrNull()?.message ?: "Image decode failed"
-                            appendLog("ERROR: ${photo.displayName}: $err")
-                            if (failureSamples.size < 5) {
-                                failureSamples.add("${photo.displayName}: $err")
-                            }
+                            null
                         }
-                    }
 
-                    if (encodedImages.isNotEmpty()) {
-                        send(
-                            OrganizerProgress.Processing(
-                                processedCount = processedCount,
-                                totalCount = photos.size,
-                                currentBatch = currentBatchNumber,
-                                totalBatches = totalBatches,
-                                activeModel = activeModel,
-                                statusMessage = "Classifying batch $currentBatchNumber of $totalBatches with Gemini...",
-                                categoryCounts = categoryCounts.toMap(),
-                                logs = runLogs.toList()
-                            )
-                        )
+                        val encodedImages = mutableListOf<EncodedImage>()
+                        val photoByIndex = mutableMapOf<Int, GalleryPhoto>()
 
-                        val classification = geminiApiClient.classifyBatch(
-                            apiKey = apiKey,
-                            preferredModel = activeModel,
-                            mode = mode,
-                            userCriteria = userCriteria,
-                            existingCategories = discoveredCategories.toSet(),
-                            images = encodedImages,
-                            onStatusUpdate = { statusMsg ->
-                                appendLog(statusMsg)
-                                send(
-                                    OrganizerProgress.Processing(
-                                        processedCount = processedCount,
-                                        totalCount = photos.size,
-                                        currentBatch = currentBatchNumber,
-                                        totalBatches = totalBatches,
-                                        activeModel = activeModel,
-                                        statusMessage = statusMsg,
-                                        categoryCounts = categoryCounts.toMap(),
-                                        logs = runLogs.toList()
-                                    )
-                                )
-                            }
-                        )
-
-                        activeModel = classification.modelUsed
-                        var batchCopied = 0
-                        var batchFailed = 0
-
-                        for (encoded in encodedImages) {
-                            currentCoroutineContext().ensureActive()
-                            val photo = photoByIndex[encoded.index] ?: continue
-                            val rawCategory = classification.categoriesByIndex[encoded.index]
-                            val sanitizedCategory = CategorySanitizer.sanitizeFolderName(
-                                raw = rawCategory.orEmpty(),
-                                fallback = CategorySanitizer.OTHER_CATEGORY
-                            )
-
-                            discoveredCategories.add(sanitizedCategory)
-
-                            val copyOutcome = repository.copyPhotoToCategory(
-                                outputTreeUri = outputTreeUri,
-                                categoryName = sanitizedCategory,
-                                photo = photo,
-                                dirCache = dirCache
-                            )
-                            val copyResult = copyOutcome.getOrNull()
-
-                            val stepMessage: String
-                            if (copyResult != null) {
-                                records.add(
-                                    OrganizedFileRecord(
+                        for ((indexInBatch, photo, encodeResult) in encodedResults) {
+                            val base64 = encodeResult.getOrNull()
+                            if (base64 != null) {
+                                encodedImages.add(
+                                    EncodedImage(
+                                        index = indexInBatch,
                                         sourceUri = photo.uri.toString(),
-                                        targetUri = copyResult.targetUri.toString(),
-                                        fileName = copyResult.finalFileName,
-                                        category = sanitizedCategory
+                                        displayName = photo.displayName,
+                                        base64Jpeg = base64
                                     )
                                 )
-                                copyResult.createdFolderUri?.let { createdFolderNames.add(sanitizedCategory) }
-                                succeeded++
-                                batchCopied++
-                                categoryCounts[sanitizedCategory] =
-                                    (categoryCounts[sanitizedCategory] ?: 0) + 1
-                                stepMessage = "Organized ${photo.displayName} -> $sanitizedCategory"
+                                photoByIndex[indexInBatch] = photo
                             } else {
-                                failed++
-                                batchFailed++
-                                val err = copyOutcome.exceptionOrNull()?.message ?: "Copy failed"
-                                appendLog("ERROR: ${photo.displayName} -> $sanitizedCategory: $err")
+                                failed.incrementAndGet()
+                                analyzedCount++
+                                processedCount.incrementAndGet()
+                                val err = encodeResult.exceptionOrNull()?.message ?: "Image decode failed"
+                                logger.append("ERROR: ${photo.displayName}: $err")
                                 if (failureSamples.size < 5) {
                                     failureSamples.add("${photo.displayName}: $err")
                                 }
-                                stepMessage = "Failed ${photo.displayName}: $err"
                             }
-                            processedCount++
+                        }
 
+                        if (encodedImages.isNotEmpty()) {
                             send(
                                 OrganizerProgress.Processing(
-                                    processedCount = processedCount,
+                                    processedCount = analyzedCount,
                                     totalCount = photos.size,
                                     currentBatch = currentBatchNumber,
                                     totalBatches = totalBatches,
                                     activeModel = activeModel,
-                                    statusMessage = stepMessage,
+                                    statusMessage = "Analyzing batch $currentBatchNumber of $totalBatches with Gemini...",
                                     categoryCounts = categoryCounts.toMap(),
-                                    logs = runLogs.toList()
+                                    logs = logger.snapshot(),
+                                    percentOverride = ((analyzedCount * 65) / photos.size).coerceIn(0, 65)
                                 )
                             )
+
+                            val classification = geminiApiClient.classifyBatch(
+                                apiKey = apiKey,
+                                preferredModel = activeModel,
+                                mode = mode,
+                                userCriteria = userCriteria,
+                                existingCategories = discoveredCategories.toSet(),
+                                images = encodedImages,
+                                onStatusUpdate = { statusMsg ->
+                                    logger.append(statusMsg)
+                                    send(
+                                        OrganizerProgress.Processing(
+                                            processedCount = analyzedCount,
+                                            totalCount = photos.size,
+                                            currentBatch = currentBatchNumber,
+                                            totalBatches = totalBatches,
+                                            activeModel = activeModel,
+                                            statusMessage = statusMsg,
+                                            categoryCounts = categoryCounts.toMap(),
+                                            logs = logger.snapshot(),
+                                            percentOverride = ((analyzedCount * 65) / photos.size).coerceIn(0, 65)
+                                        )
+                                    )
+                                }
+                            )
+
+                            activeModel = classification.modelUsed
+
+                            for (encoded in encodedImages) {
+                                val photo = photoByIndex[encoded.index] ?: continue
+                                val rawCategory = classification.categoriesByIndex[encoded.index]
+                                val sanitizedCategory = CategorySanitizer.sanitizeFolderName(
+                                    raw = rawCategory.orEmpty(),
+                                    fallback = CategorySanitizer.UNCATEGORIZED_CATEGORY
+                                )
+                                val summary = classification.summariesByIndex[encoded.index].orEmpty()
+                                discoveredCategories.add(sanitizedCategory)
+                                categorySamples.getOrPut(sanitizedCategory) { mutableListOf() }.add(summary)
+                                classifiedPhotos.add(ClassifiedPhoto(photo, sanitizedCategory, summary))
+                                analyzedCount++
+                            }
+                            logger.append("Batch $currentBatchNumber/$totalBatches analyzed (${encodedImages.size} photos).")
                         }
-                        appendLog("Batch $currentBatchNumber/$totalBatches complete: $batchCopied copied, $batchFailed failed.")
                     }
+
+                    val categoryMapping: Map<String, String> = if (totalBatches > 1 && categorySamples.size > 1) {
+                        send(
+                            OrganizerProgress.Processing(
+                                processedCount = analyzedCount,
+                                totalCount = photos.size,
+                                currentBatch = totalBatches,
+                                totalBatches = totalBatches,
+                                activeModel = activeModel,
+                                statusMessage = "Refining categories across your gallery...",
+                                categoryCounts = emptyMap(),
+                                logs = logger.snapshot(),
+                                percentOverride = 70
+                            )
+                        )
+                        runCatching {
+                            geminiApiClient.consolidateAutoCategories(
+                                apiKey = apiKey,
+                                preferredModel = activeModel,
+                                categorySamples = categorySamples,
+                                onStatusUpdate = { msg -> logger.append(msg) }
+                            )
+                        }.getOrElse { err ->
+                            logger.append("Category refinement skipped (${err.message ?: "error"}); using batch categories.")
+                            categorySamples.keys.associateWith { it }
+                        }
+                    } else {
+                        categorySamples.keys.associateWith { it }
+                    }
+
+                    val mergedCount = categoryMapping.count { (k, v) -> k != v }
+                    if (mergedCount > 0) {
+                        logger.append("Unified $mergedCount folder name(s) across gallery.")
+                    }
+
+                    val copiedDone = AtomicInteger(0)
+                    val totalToCopy = classifiedPhotos.size.coerceAtLeast(1)
+                    val copySemaphore = Semaphore(4)
+
+                    classifiedPhotos.map { item ->
+                        async(Dispatchers.IO) {
+                            copySemaphore.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                val finalCategory = CategorySanitizer.sanitizeFolderName(
+                                    raw = categoryMapping[item.initialCategory] ?: item.initialCategory,
+                                    fallback = CategorySanitizer.UNCATEGORIZED_CATEGORY
+                                )
+
+                                val copyOutcome = repository.copyPhotoToCategory(
+                                    outputTreeUri = outputTreeUri,
+                                    categoryName = finalCategory,
+                                    photo = item.photo,
+                                    dirCache = dirCache,
+                                    filenameCache = filenameCache,
+                                    deferMediaScan = true
+                                )
+                                val copyResult = copyOutcome.getOrNull()
+
+                                val stepMessage: String
+                                if (copyResult != null) {
+                                    records.add(
+                                        OrganizedFileRecord(
+                                            sourceUri = item.photo.uri.toString(),
+                                            targetUri = copyResult.targetUri.toString(),
+                                            fileName = copyResult.finalFileName,
+                                            category = finalCategory
+                                        )
+                                    )
+                                    if (copyResult.targetUri.scheme == "file") {
+                                        copyResult.targetUri.path?.let { copiedFilePaths.add(it) }
+                                    }
+                                    copyResult.createdFolderUri?.let { createdFolderNames.add(finalCategory) }
+                                    succeeded.incrementAndGet()
+                                    categoryCounts.merge(finalCategory, 1, Int::plus)
+                                    stepMessage = "Organized ${item.photo.displayName} -> $finalCategory"
+                                } else {
+                                    failed.incrementAndGet()
+                                    val err = copyOutcome.exceptionOrNull()?.message ?: "Copy failed"
+                                    logger.append("ERROR: ${item.photo.displayName} -> $finalCategory: $err")
+                                    if (failureSamples.size < 5) {
+                                        failureSamples.add("${item.photo.displayName}: $err")
+                                    }
+                                    stepMessage = "Failed ${item.photo.displayName}: $err"
+                                }
+                                val doneCopy = copiedDone.incrementAndGet()
+                                processedCount.incrementAndGet()
+                                maybeSendProgress(
+                                    currentBatch = totalBatches,
+                                    statusMessage = stepMessage,
+                                    percentOverride = 70 + ((doneCopy * 30) / totalToCopy).coerceIn(0, 30)
+                                )
+                            }
+                        }
+                    }.awaitAll()
+                } else {
+                    val copySemaphore = Semaphore(4)
+                    var pendingCopyJob: Deferred<Unit>? = null
+
+                    for ((batchIndex, batch) in batches.withIndex()) {
+                        currentCoroutineContext().ensureActive()
+                        val currentBatchNumber = batchIndex + 1
+
+                        logger.append("Batch $currentBatchNumber/$totalBatches: encoding ${batch.size} image(s)...")
+                        maybeSendProgress(
+                            currentBatch = currentBatchNumber,
+                            statusMessage = "Encoding batch $currentBatchNumber of $totalBatches...",
+                            force = true
+                        )
+
+                        val encodedResults = nextEncodedDeferred!!.await()
+                        nextEncodedDeferred = if (batchIndex + 1 < batches.size) {
+                            encodeBatchAsync(batches[batchIndex + 1])
+                        } else {
+                            null
+                        }
+
+                        val encodedImages = mutableListOf<EncodedImage>()
+                        val photoByIndex = mutableMapOf<Int, GalleryPhoto>()
+
+                        for ((indexInBatch, photo, encodeResult) in encodedResults) {
+                            val base64 = encodeResult.getOrNull()
+                            if (base64 != null) {
+                                encodedImages.add(
+                                    EncodedImage(
+                                        index = indexInBatch,
+                                        sourceUri = photo.uri.toString(),
+                                        displayName = photo.displayName,
+                                        base64Jpeg = base64
+                                    )
+                                )
+                                photoByIndex[indexInBatch] = photo
+                            } else {
+                                failed.incrementAndGet()
+                                processedCount.incrementAndGet()
+                                val err = encodeResult.exceptionOrNull()?.message ?: "Image decode failed"
+                                logger.append("ERROR: ${photo.displayName}: $err")
+                                if (failureSamples.size < 5) {
+                                    failureSamples.add("${photo.displayName}: $err")
+                                }
+                            }
+                        }
+
+                        if (encodedImages.isNotEmpty()) {
+                            maybeSendProgress(
+                                currentBatch = currentBatchNumber,
+                                statusMessage = "Classifying batch $currentBatchNumber of $totalBatches with Gemini...",
+                                force = true
+                            )
+
+                            val classification = geminiApiClient.classifyBatch(
+                                apiKey = apiKey,
+                                preferredModel = activeModel,
+                                mode = mode,
+                                userCriteria = userCriteria,
+                                existingCategories = discoveredCategories.toSet(),
+                                images = encodedImages,
+                                onStatusUpdate = { statusMsg ->
+                                    logger.append(statusMsg)
+                                    maybeSendProgress(
+                                        currentBatch = currentBatchNumber,
+                                        statusMessage = statusMsg,
+                                        force = true
+                                    )
+                                }
+                            )
+
+                            activeModel = classification.modelUsed
+
+                            val toCopy = encodedImages.mapNotNull { encoded ->
+                                val photo = photoByIndex[encoded.index] ?: return@mapNotNull null
+                                val rawCategory = classification.categoriesByIndex[encoded.index]
+                                val sanitizedCategory = CategorySanitizer.sanitizeFolderName(
+                                    raw = rawCategory.orEmpty(),
+                                    fallback = CategorySanitizer.OTHER_CATEGORY
+                                )
+                                discoveredCategories.add(sanitizedCategory)
+                                photo to sanitizedCategory
+                            }
+
+                            pendingCopyJob?.await()
+                            pendingCopyJob = async(Dispatchers.IO) {
+                                val batchCopied = AtomicInteger(0)
+                                val batchFailed = AtomicInteger(0)
+
+                                toCopy.map { (photo, sanitizedCategory) ->
+                                    async(Dispatchers.IO) {
+                                        copySemaphore.withPermit {
+                                            currentCoroutineContext().ensureActive()
+                                            val copyOutcome = repository.copyPhotoToCategory(
+                                                outputTreeUri = outputTreeUri,
+                                                categoryName = sanitizedCategory,
+                                                photo = photo,
+                                                dirCache = dirCache,
+                                                filenameCache = filenameCache,
+                                                deferMediaScan = true
+                                            )
+                                            val copyResult = copyOutcome.getOrNull()
+
+                                            val stepMessage: String
+                                            if (copyResult != null) {
+                                                records.add(
+                                                    OrganizedFileRecord(
+                                                        sourceUri = photo.uri.toString(),
+                                                        targetUri = copyResult.targetUri.toString(),
+                                                        fileName = copyResult.finalFileName,
+                                                        category = sanitizedCategory
+                                                    )
+                                                )
+                                                if (copyResult.targetUri.scheme == "file") {
+                                                    copyResult.targetUri.path?.let { copiedFilePaths.add(it) }
+                                                }
+                                                copyResult.createdFolderUri?.let { createdFolderNames.add(sanitizedCategory) }
+                                                succeeded.incrementAndGet()
+                                                batchCopied.incrementAndGet()
+                                                categoryCounts.merge(sanitizedCategory, 1, Int::plus)
+                                                stepMessage = "Organized ${photo.displayName} -> $sanitizedCategory"
+                                            } else {
+                                                failed.incrementAndGet()
+                                                batchFailed.incrementAndGet()
+                                                val err = copyOutcome.exceptionOrNull()?.message ?: "Copy failed"
+                                                logger.append("ERROR: ${photo.displayName} -> $sanitizedCategory: $err")
+                                                if (failureSamples.size < 5) {
+                                                    failureSamples.add("${photo.displayName}: $err")
+                                                }
+                                                stepMessage = "Failed ${photo.displayName}: $err"
+                                            }
+                                            processedCount.incrementAndGet()
+                                            maybeSendProgress(
+                                                currentBatch = currentBatchNumber,
+                                                statusMessage = stepMessage
+                                            )
+                                        }
+                                    }
+                                }.awaitAll()
+                                logger.append("Batch $currentBatchNumber/$totalBatches complete: ${batchCopied.get()} copied, ${batchFailed.get()} failed.")
+                            }
+                        }
+                    }
+                    pendingCopyJob?.await()
                 }
             }
+
+            repository.scanNewFiles(copiedFilePaths.toList())
 
             send(
                 OrganizerProgress.ReadyForReview(
                     RunSummary(
-                        totalProcessed = processedCount,
-                        succeeded = succeeded,
-                        failed = failed,
+                        totalProcessed = processedCount.get(),
+                        succeeded = succeeded.get(),
+                        failed = failed.get(),
                         categoryCounts = categoryCounts.toMap(),
                         records = records.toList(),
                         outputTreeUri = outputTreeUri.toString(),
                         createdFolderNames = createdFolderNames.toList(),
                         activeModelUsed = activeModel,
                         failureSamples = failureSamples.toList(),
-                        logs = runLogs.toList()
+                        logs = logger.snapshot()
                     )
                 )
             )
@@ -471,8 +521,8 @@ class OrganizerEngine(
             throw e
         } catch (e: Exception) {
             val msg = e.message ?: "Unexpected error"
-            appendLog("ERROR: $msg")
-            send(OrganizerProgress.Error(msg, runLogs.toList()))
+            logger.append("ERROR: $msg")
+            send(OrganizerProgress.Error(msg, logger.snapshot()))
         }
     }.flowOn(Dispatchers.IO)
 
@@ -484,21 +534,15 @@ class OrganizerEngine(
     ): Flow<OrganizerProgress> = channelFlow {
         val modelMgr = localModelManager
             ?: throw IllegalStateException("LocalModelManager is required for Fast Local Mode")
-        val runLogs = ArrayDeque<String>()
-        fun appendLog(entry: String) {
-            if (runLogs.size >= 120) {
-                runLogs.removeFirst()
-            }
-            runLogs.addLast(entry)
-        }
+        val logger = ThreadSafeRunLogger()
 
         try {
             send(OrganizerProgress.Scanning(0))
 
             repository.verifyOutputDirectoryWritable(outputTreeUri).onFailure { err ->
                 val msg = err.message ?: "Output directory is not writable."
-                appendLog("ERROR: $msg")
-                send(OrganizerProgress.Error(msg, runLogs.toList()))
+                logger.append("ERROR: $msg")
+                send(OrganizerProgress.Error(msg, logger.snapshot()))
                 return@channelFlow
             }
 
@@ -519,7 +563,7 @@ class OrganizerEngine(
                 return@channelFlow
             }
 
-            appendLog("Found ${photos.size} image(s). Preparing local MobileCLIP2-S0...")
+            logger.append("Found ${photos.size} image(s). Preparing local MobileCLIP2-S0...")
             send(OrganizerProgress.Scanning(photos.size))
 
             val modelFiles = modelMgr.ensureModelsDownloaded { dl ->
@@ -535,18 +579,18 @@ class OrganizerEngine(
                         activeModel = LOCAL_MODEL_LABEL,
                         statusMessage = "Downloading ${dl.fileName}: %.1f / %.1f MB ($pct%%)".format(mbDone, mbTotal),
                         categoryCounts = emptyMap(),
-                        logs = runLogs.toList(),
+                        logs = logger.snapshot(),
                         percentOverride = pct
                     )
                 )
             }.getOrElse { err ->
                 val msg = "Model download failed: ${err.message ?: "Network error"}"
-                appendLog("ERROR: $msg")
-                send(OrganizerProgress.Error(msg, runLogs.toList()))
+                logger.append("ERROR: $msg")
+                send(OrganizerProgress.Error(msg, logger.snapshot()))
                 return@channelFlow
             }
 
-            appendLog("MobileCLIP2-S0 ready. Encoding category prompts...")
+            logger.append("MobileCLIP2-S0 ready. Starting 3-stage concurrent pipeline...")
             send(
                 OrganizerProgress.Processing(
                     processedCount = 0,
@@ -556,127 +600,179 @@ class OrganizerEngine(
                     activeModel = LOCAL_MODEL_LABEL,
                     statusMessage = "Loading MobileCLIP2-S0 ONNX sessions...",
                     categoryCounts = emptyMap(),
-                    logs = runLogs.toList(),
+                    logs = logger.snapshot(),
                     percentOverride = 0
                 )
             )
 
-            val categoryCounts = linkedMapOf<String, Int>()
-            val records = mutableListOf<OrganizedFileRecord>()
-            val createdFolderNames = linkedSetOf<String>()
-            val failureSamples = mutableListOf<String>()
-            val dirCache = mutableMapOf<String, Pair<DocumentFile, Boolean>>()
-            var processedCount = 0
-            var succeeded = 0
-            var failed = 0
+            val categoryCounts = ConcurrentHashMap<String, Int>()
+            val records = ConcurrentLinkedQueue<OrganizedFileRecord>()
+            val createdFolderNames = ConcurrentHashMap.newKeySet<String>()
+            val failureSamples = ConcurrentLinkedQueue<String>()
+            val dirCache = ConcurrentHashMap<String, Pair<DocumentFile, Boolean>>()
+            val filenameCache = ConcurrentHashMap<String, MutableSet<String>>()
+            val copiedFilePaths = ConcurrentLinkedQueue<String>()
+
+            val processedCount = AtomicInteger(0)
+            val succeeded = AtomicInteger(0)
+            val failed = AtomicInteger(0)
+            val lastProgressSentMs = AtomicLong(0L)
+
+            suspend fun maybeSendProgress(statusMessage: String, force: Boolean = false) {
+                val done = processedCount.get()
+                val now = System.currentTimeMillis()
+                val prev = lastProgressSentMs.get()
+                if (force || done == photos.size || (now - prev >= 80L && lastProgressSentMs.compareAndSet(prev, now))) {
+                    if (done == photos.size || force) {
+                        lastProgressSentMs.set(now)
+                    }
+                    send(
+                        OrganizerProgress.Processing(
+                            processedCount = done,
+                            totalCount = photos.size,
+                            currentBatch = 1,
+                            totalBatches = 1,
+                            activeModel = LOCAL_MODEL_LABEL,
+                            statusMessage = statusMessage,
+                            categoryCounts = categoryCounts.toMap(),
+                            logs = logger.snapshot()
+                        )
+                    )
+                }
+            }
 
             LocalVisionLanguageEngine(modelFiles).use { vlm ->
-                val concepts = if (mode == CategorizationMode.CUSTOM) {
-                    customConcepts
-                } else {
-                    LocalCategorizationPlanner.DEFAULT_GALLERY_CONCEPTS
-                }
-
-                // Single/chunked batched text encoding with 3-prompt ensembling
-                val promptsPerConcept = concepts.map { LocalCategorizationPlanner.buildEnsemblePrompts(it) }
-                val flatConceptPrompts = promptsPerConcept.flatten()
-                val flatConceptEmbeddings = ArrayList<FloatArray>(flatConceptPrompts.size)
-                for (promptChunk in flatConceptPrompts.chunked(64)) {
-                    flatConceptEmbeddings.addAll(vlm.encodeTextsBatch(promptChunk))
-                }
-
-                val conceptEmbeddings = ArrayList<Pair<String, FloatArray>>(concepts.size)
-                var offset = 0
-                for (i in concepts.indices) {
-                    val count = promptsPerConcept[i].size
-                    val avg = LocalCategorizationPlanner.averageAndNormalize(
-                        flatConceptEmbeddings.subList(offset, offset + count)
-                    )
-                    conceptEmbeddings.add(concepts[i].folderName to avg)
-                    offset += count
-                }
-
-                val negativeEmbeddings = if (mode == CategorizationMode.CUSTOM) {
-                    vlm.encodeTextsBatch(LocalCategorizationPlanner.NEGATIVE_ANCHOR_PROMPTS)
-                } else {
-                    emptyList()
-                }
-
-                val batchSize = LOCAL_VISION_BATCH_SIZE
-                val batches = photos.chunked(batchSize)
-                val totalBatches = batches.size
-                appendLog("Encoded ${concepts.size} category prompt ensembles. Running pipelined inference over $totalBatches batch(es)...")
-
                 val startNs = System.nanoTime()
 
                 coroutineScope {
-                    fun preprocessBatchAsync(batch: List<GalleryPhoto>): Deferred<List<Pair<GalleryPhoto, FloatArray?>>> =
-                        async(Dispatchers.IO) {
-                            batch.map { photo ->
-                                async(Dispatchers.IO) {
-                                    photo to vlm.preprocessImageToPixels(photo.uri, repository::openInputStream)
-                                }
-                            }.awaitAll()
-                        }
-
-                    var currentPreprocessDeferred: Deferred<List<Pair<GalleryPhoto, FloatArray?>>>? =
-                        if (batches.isNotEmpty()) preprocessBatchAsync(batches[0]) else null
-
-                    for (batchIndex in batches.indices) {
-                        currentCoroutineContext().ensureActive()
-                        val currentBatchNumber = batchIndex + 1
-
-                        val preprocessedBatch = currentPreprocessDeferred!!.await()
-                        currentPreprocessDeferred = if (batchIndex + 1 < batches.size) {
-                            preprocessBatchAsync(batches[batchIndex + 1])
+                    // Overlap text prompt encoding with Stage 1 image decoding
+                    val promptsDeferred = async(Dispatchers.IO) {
+                        val concepts = if (mode == CategorizationMode.CUSTOM) {
+                            customConcepts
                         } else {
-                            null
+                            LocalCategorizationPlanner.DEFAULT_GALLERY_CONCEPTS
                         }
+                        val promptsPerConcept = concepts.map { LocalCategorizationPlanner.buildEnsemblePrompts(it) }
+                        val flatConceptPrompts = promptsPerConcept.flatten()
+                        val flatConceptEmbeddings = ArrayList<FloatArray>(flatConceptPrompts.size)
+                        for (promptChunk in flatConceptPrompts.chunked(64)) {
+                            flatConceptEmbeddings.addAll(vlm.encodeTextsBatch(promptChunk))
+                        }
+                        val conceptEmbeddings = ArrayList<Pair<String, FloatArray>>(concepts.size)
+                        var offset = 0
+                        for (i in concepts.indices) {
+                            val count = promptsPerConcept[i].size
+                            val avg = LocalCategorizationPlanner.averageAndNormalize(
+                                flatConceptEmbeddings.subList(offset, offset + count)
+                            )
+                            conceptEmbeddings.add(concepts[i].folderName to avg)
+                            offset += count
+                        }
+                        val negativeEmbeddings = if (mode == CategorizationMode.CUSTOM) {
+                            vlm.encodeTextsBatch(LocalCategorizationPlanner.NEGATIVE_ANCHOR_PROMPTS)
+                        } else {
+                            emptyList()
+                        }
+                        Triple(concepts.size, conceptEmbeddings, negativeEmbeddings)
+                    }
 
-                        val validPhotos = mutableListOf<GalleryPhoto>()
-                        val validPixels = mutableListOf<FloatArray>()
+                    // Stage 1: Parallel Decode Pool (4 workers)
+                    val photoQueue = ConcurrentLinkedQueue(photos)
+                    val decodedChannel = Channel<Pair<GalleryPhoto, FloatArray?>>(capacity = 16)
+                    val decodeWorkersRemaining = AtomicInteger(4)
 
-                        for ((photo, pixels) in preprocessedBatch) {
-                            if (pixels != null) {
-                                validPhotos.add(photo)
-                                validPixels.add(pixels)
-                            } else {
-                                failed++
-                                processedCount++
-                                appendLog("ERROR: ${photo.displayName}: Unable to decode image")
-                                if (failureSamples.size < 5) {
-                                    failureSamples.add("${photo.displayName}: Unable to decode image")
+                    repeat(4) {
+                        launch(Dispatchers.IO) {
+                            try {
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val photo = photoQueue.poll() ?: break
+                                    val pixels = vlm.preprocessImageToPixels(photo.uri, repository::openInputStream)
+                                    decodedChannel.send(photo to pixels)
+                                }
+                            } finally {
+                                if (decodeWorkersRemaining.decrementAndGet() == 0) {
+                                    decodedChannel.close()
                                 }
                             }
                         }
+                    }
 
-                        if (validPixels.isNotEmpty()) {
-                            val embeddings = vlm.encodePreprocessedBatch(validPixels)
-                            val assignedCategories = if (mode == CategorizationMode.CUSTOM) {
-                                embeddings.map { emb ->
-                                    LocalCategorizationPlanner.assignCustomCategory(
-                                        imageEmbedding = emb,
-                                        conceptEmbeddings = conceptEmbeddings,
-                                        negativeEmbeddings = negativeEmbeddings
-                                    )
-                                }
-                            } else {
-                                LocalCategorizationPlanner.assignAutoCategories(
-                                    imageEmbeddings = embeddings,
-                                    conceptEmbeddings = conceptEmbeddings
-                                )
-                            }
+                    // Stage 2: Batched ORT Vision Inference
+                    val copyChannel = Channel<Pair<GalleryPhoto, String>>(capacity = 32)
+                    launch(Dispatchers.Default) {
+                        try {
+                            val (conceptCount, conceptEmbeddings, negativeEmbeddings) = promptsDeferred.await()
+                            logger.append("Encoded $conceptCount category prompt ensembles. Running 3-stage pipeline...")
+                            val optimalBatchSize = vlm.getOptimalBatchSize().coerceAtLeast(1)
 
-                            for (i in validPhotos.indices) {
+                            while (true) {
                                 currentCoroutineContext().ensureActive()
-                                val photo = validPhotos[i]
-                                val category = assignedCategories[i]
+                                val first = decodedChannel.receiveCatching().getOrNull() ?: break
+                                val batch = ArrayList<Pair<GalleryPhoto, FloatArray?>>(optimalBatchSize)
+                                batch.add(first)
+                                while (batch.size < optimalBatchSize) {
+                                    val next = decodedChannel.tryReceive().getOrNull() ?: break
+                                    batch.add(next)
+                                }
 
+                                val validPhotos = ArrayList<GalleryPhoto>(batch.size)
+                                val validPixels = ArrayList<FloatArray>(batch.size)
+
+                                for ((photo, pixels) in batch) {
+                                    if (pixels != null) {
+                                        validPhotos.add(photo)
+                                        validPixels.add(pixels)
+                                    } else {
+                                        failed.incrementAndGet()
+                                        processedCount.incrementAndGet()
+                                        logger.append("ERROR: ${photo.displayName}: Unable to decode image")
+                                        if (failureSamples.size < 5) {
+                                            failureSamples.add("${photo.displayName}: Unable to decode image")
+                                        }
+                                        maybeSendProgress("Failed ${photo.displayName}: Unable to decode image")
+                                    }
+                                }
+
+                                if (validPixels.isNotEmpty()) {
+                                    val embeddings = vlm.encodePreprocessedBatch(validPixels)
+                                    val assignedCategories = if (mode == CategorizationMode.CUSTOM) {
+                                        embeddings.map { emb ->
+                                            LocalCategorizationPlanner.assignCustomCategoryFast(
+                                                imageEmbedding = emb,
+                                                conceptEmbeddings = conceptEmbeddings,
+                                                negativeEmbeddings = negativeEmbeddings
+                                            )
+                                        }
+                                    } else {
+                                        LocalCategorizationPlanner.assignAutoCategoriesFast(
+                                            imageEmbeddings = embeddings,
+                                            conceptEmbeddings = conceptEmbeddings
+                                        )
+                                    }
+
+                                    for (i in validPhotos.indices) {
+                                        copyChannel.send(validPhotos[i] to assignedCategories[i])
+                                    }
+                                }
+                            }
+                        } finally {
+                            copyChannel.close()
+                        }
+                    }
+
+                    // Stage 3: Parallel Copy Pool (4 workers)
+                    repeat(4) {
+                        launch(Dispatchers.IO) {
+                            for ((photo, category) in copyChannel) {
+                                currentCoroutineContext().ensureActive()
                                 val copyOutcome = repository.copyPhotoToCategory(
                                     outputTreeUri = outputTreeUri,
                                     categoryName = category,
                                     photo = photo,
-                                    dirCache = dirCache
+                                    dirCache = dirCache,
+                                    filenameCache = filenameCache,
+                                    deferMediaScan = true
                                 )
                                 val copyResult = copyOutcome.getOrNull()
 
@@ -690,55 +786,48 @@ class OrganizerEngine(
                                             category = category
                                         )
                                     )
+                                    if (copyResult.targetUri.scheme == "file") {
+                                        copyResult.targetUri.path?.let { copiedFilePaths.add(it) }
+                                    }
                                     copyResult.createdFolderUri?.let { createdFolderNames.add(category) }
-                                    succeeded++
-                                    categoryCounts[category] = (categoryCounts[category] ?: 0) + 1
+                                    succeeded.incrementAndGet()
+                                    categoryCounts.merge(category, 1, Int::plus)
                                     stepMessage = "Organized ${photo.displayName} -> $category"
                                 } else {
-                                    failed++
+                                    failed.incrementAndGet()
                                     val err = copyOutcome.exceptionOrNull()?.message ?: "Copy failed"
-                                    appendLog("ERROR: ${photo.displayName} -> $category: $err")
+                                    logger.append("ERROR: ${photo.displayName} -> $category: $err")
                                     if (failureSamples.size < 5) {
                                         failureSamples.add("${photo.displayName}: $err")
                                     }
                                     stepMessage = "Failed ${photo.displayName}: $err"
                                 }
-                                processedCount++
-
-                                send(
-                                    OrganizerProgress.Processing(
-                                        processedCount = processedCount,
-                                        totalCount = photos.size,
-                                        currentBatch = currentBatchNumber,
-                                        totalBatches = totalBatches,
-                                        activeModel = LOCAL_MODEL_LABEL,
-                                        statusMessage = stepMessage,
-                                        categoryCounts = categoryCounts.toMap(),
-                                        logs = runLogs.toList()
-                                    )
-                                )
+                                processedCount.incrementAndGet()
+                                maybeSendProgress(stepMessage)
                             }
                         }
                     }
                 }
 
                 val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
-                appendLog("Completed ${photos.size} photos locally in %.2fs.".format(elapsedSec))
+                logger.append("Completed ${photos.size} photos locally in %.2fs.".format(elapsedSec))
             }
+
+            repository.scanNewFiles(copiedFilePaths.toList())
 
             send(
                 OrganizerProgress.ReadyForReview(
                     RunSummary(
-                        totalProcessed = processedCount,
-                        succeeded = succeeded,
-                        failed = failed,
+                        totalProcessed = processedCount.get(),
+                        succeeded = succeeded.get(),
+                        failed = failed.get(),
                         categoryCounts = categoryCounts.toMap(),
                         records = records.toList(),
                         outputTreeUri = outputTreeUri.toString(),
                         createdFolderNames = createdFolderNames.toList(),
                         activeModelUsed = LOCAL_MODEL_LABEL,
                         failureSamples = failureSamples.toList(),
-                        logs = runLogs.toList()
+                        logs = logger.snapshot()
                     )
                 )
             )
@@ -746,8 +835,8 @@ class OrganizerEngine(
             throw e
         } catch (e: Exception) {
             val msg = e.message ?: "Unexpected error"
-            appendLog("ERROR: $msg")
-            send(OrganizerProgress.Error(msg, runLogs.toList()))
+            logger.append("ERROR: $msg")
+            send(OrganizerProgress.Error(msg, logger.snapshot()))
         }
     }.flowOn(Dispatchers.IO)
 
@@ -780,8 +869,25 @@ class OrganizerEngine(
         deletedCount
     }
 
+    private class ThreadSafeRunLogger {
+        private val runLogs = ArrayDeque<String>()
+
+        @Volatile
+        private var cachedSnapshot: List<String> = emptyList()
+
+        @Synchronized
+        fun append(entry: String) {
+            if (runLogs.size >= 120) {
+                runLogs.removeFirst()
+            }
+            runLogs.addLast(entry)
+            cachedSnapshot = runLogs.toList()
+        }
+
+        fun snapshot(): List<String> = cachedSnapshot
+    }
+
     private companion object {
         const val LOCAL_MODEL_LABEL = "MobileCLIP2-S0 (Local)"
-        const val LOCAL_VISION_BATCH_SIZE = 6
     }
 }

@@ -40,7 +40,7 @@ data class OrganizerUiState(
     val outputDirLabel: String = "Not selected",
     val mode: CategorizationMode = CategorizationMode.AUTO,
     val userCriteria: String = "",
-    val batchSize: Int = 10,
+    val batchSize: Int = 12,
     val hasAllFilesAccess: Boolean = false,
     val hasNotificationPermission: Boolean = true,
     val isIgnoringBatteryOptimizations: Boolean = false,
@@ -60,7 +60,7 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
     init {
         val savedApiKey = prefs.getApiKey() ?: ""
         val savedModel = prefs.getSelectedModel() ?: GeminiModels.DEFAULT_MODEL
-        val savedBatchSize = prefs.getBatchSize().coerceIn(4, 12)
+        val savedBatchSize = prefs.getBatchSize().coerceIn(4, 20)
         val savedInputUri = prefs.getInputTreeUri()
         val savedOutputUri = prefs.getOutputTreeUri()
 
@@ -232,7 +232,7 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun updateBatchSize(batchSize: Int) {
-        val clamped = batchSize.coerceIn(4, 12)
+        val clamped = batchSize.coerceIn(4, 20)
         prefs.setBatchSize(clamped)
         _uiState.update { it.copy(batchSize = clamped) }
     }

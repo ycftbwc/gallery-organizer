@@ -6,6 +6,9 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import android.net.Uri
 import java.io.Closeable
 import java.io.InputStream
@@ -13,9 +16,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
-import kotlin.math.max
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import kotlin.math.min
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class LocalVisionLanguageEngine(
@@ -23,24 +26,57 @@ class LocalVisionLanguageEngine(
 ) : Closeable {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private val tokenizer: ClipBpeTokenizer = ClipBpeTokenizer.fromFile(modelFiles.tokenizerFile)
+    private val tokenizer: ClipBpeTokenizer
 
-    private val sessionOptions: OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
-        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 6))
-        setInterOpNumThreads(1)
-        setMemoryPatternOptimization(true)
+    private val visionSessionOptions: OrtSession.SessionOptions
+    private val textSessionOptions: OrtSession.SessionOptions
+
+    private val visionSession: OrtSession
+    private val textSession: OrtSession
+
+    init {
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+
+        visionSessionOptions = OrtSession.SessionOptions().apply {
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setIntraOpNumThreads(threads)
+            setInterOpNumThreads(1)
+            setMemoryPatternOptimization(true)
+            setCPUArenaAllocator(true)
+            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            runCatching {
+                addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+            }
+        }
+
+        textSessionOptions = OrtSession.SessionOptions().apply {
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setIntraOpNumThreads(threads)
+            setInterOpNumThreads(1)
+            setMemoryPatternOptimization(true)
+            setCPUArenaAllocator(true)
+            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+        }
+
+        val executor = Executors.newFixedThreadPool(3)
+        try {
+            val tokenizerFuture = executor.submit(Callable {
+                ClipBpeTokenizer.fromFile(modelFiles.tokenizerFile)
+            })
+            val visionFuture = executor.submit(Callable {
+                env.createSession(modelFiles.visionModelFile.absolutePath, visionSessionOptions)
+            })
+            val textFuture = executor.submit(Callable {
+                env.createSession(modelFiles.textModelFile.absolutePath, textSessionOptions)
+            })
+
+            tokenizer = tokenizerFuture.get()
+            visionSession = visionFuture.get()
+            textSession = textFuture.get()
+        } finally {
+            executor.shutdown()
+        }
     }
-
-    private val visionSession: OrtSession = env.createSession(
-        modelFiles.visionModelFile.absolutePath,
-        sessionOptions
-    )
-
-    private val textSession: OrtSession = env.createSession(
-        modelFiles.textModelFile.absolutePath,
-        sessionOptions
-    )
 
     private val visionInputName: String = visionSession.inputNames.first()
     private val textInputName: String = textSession.inputNames.first()
@@ -57,20 +93,43 @@ class LocalVisionLanguageEngine(
         if (dim0 > 0L) dim0.toInt() else Int.MAX_VALUE
     }
 
+    private val tempStorageThreadLocal: ThreadLocal<ByteArray> =
+        ThreadLocal.withInitial { ByteArray(64 * 1024) }
+
+    private val targetBitmapThreadLocal: ThreadLocal<Bitmap> =
+        ThreadLocal.withInitial { Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888) }
+
+    private val filterPaintThreadLocal: ThreadLocal<Paint> =
+        ThreadLocal.withInitial { Paint(Paint.FILTER_BITMAP_FLAG) }
+
     private val pixelBufferThreadLocal: ThreadLocal<IntArray> =
         ThreadLocal.withInitial { IntArray(IMAGE_PIXEL_COUNT) }
+
+    private val visionFloatBufferThreadLocal: ThreadLocal<FloatBuffer?> = ThreadLocal()
+    private val textLongBufferThreadLocal: ThreadLocal<LongBuffer?> = ThreadLocal()
+
+    fun getOptimalBatchSize(): Int = min(visionMaxBatchSize, DEFAULT_VISION_BATCH_SIZE)
 
     fun preprocessImageToPixels(
         uri: Uri,
         openStream: (Uri) -> InputStream?
     ): FloatArray? {
+        val tempStorage = tempStorageThreadLocal.get()
+        val filePath = if (uri.scheme == "file") uri.path else null
+
         val bounds = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
+            inTempStorage = tempStorage
         }
-        val boundsDecoded = openStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, bounds)
+        val boundsDecoded = if (filePath != null) {
+            BitmapFactory.decodeFile(filePath, bounds)
             true
-        } ?: false
+        } else {
+            openStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+                true
+            } ?: false
+        }
 
         if (!boundsDecoded || bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             return null
@@ -84,48 +143,36 @@ class LocalVisionLanguageEngine(
 
         val decodeOptions = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredConfig = Bitmap.Config.RGB_565
+            inScaled = false
+            inTempStorage = tempStorage
         }
 
-        val decodedBitmap = openStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOptions)
-        } ?: return null
-
-        var scaledBitmap: Bitmap? = null
-        var croppedBitmap: Bitmap? = null
+        var decodedBitmap = decodeBitmap(filePath, uri, openStream, decodeOptions)
+        if (decodedBitmap == null) {
+            decodeOptions.inPreferredConfig = Bitmap.Config.ARGB_8888
+            decodedBitmap = decodeBitmap(filePath, uri, openStream, decodeOptions) ?: return null
+        }
 
         return try {
             val srcW = decodedBitmap.width
             val srcH = decodedBitmap.height
             if (srcW <= 0 || srcH <= 0) return null
 
-            val shortEdge = min(srcW, srcH)
-            val scale = INPUT_SIZE.toFloat() / shortEdge.toFloat()
-            val targetW = max(INPUT_SIZE, (srcW * scale).roundToInt())
-            val targetH = max(INPUT_SIZE, (srcH * scale).roundToInt())
+            val srcCropSize = min(srcW, srcH)
+            val srcCropX = (srcW - srcCropSize) / 2
+            val srcCropY = (srcH - srcCropSize) / 2
 
-            scaledBitmap = if (targetW == srcW && targetH == srcH) {
-                decodedBitmap
-            } else {
-                Bitmap.createScaledBitmap(decodedBitmap, targetW, targetH, true)
-            }
+            val targetBitmap = targetBitmapThreadLocal.get()
+                ?: Bitmap.createBitmap(INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
+            val paint = filterPaintThreadLocal.get() ?: Paint(Paint.FILTER_BITMAP_FLAG)
 
-            val cropX = ((scaledBitmap.width - INPUT_SIZE) / 2).coerceAtLeast(0)
-            val cropY = ((scaledBitmap.height - INPUT_SIZE) / 2).coerceAtLeast(0)
-
-            croppedBitmap = if (
-                cropX == 0 &&
-                cropY == 0 &&
-                scaledBitmap.width == INPUT_SIZE &&
-                scaledBitmap.height == INPUT_SIZE
-            ) {
-                scaledBitmap
-            } else {
-                Bitmap.createBitmap(scaledBitmap, cropX, cropY, INPUT_SIZE, INPUT_SIZE)
-            }
+            val srcRect = Rect(srcCropX, srcCropY, srcCropX + srcCropSize, srcCropY + srcCropSize)
+            val dstRect = Rect(0, 0, INPUT_SIZE, INPUT_SIZE)
+            Canvas(targetBitmap).drawBitmap(decodedBitmap, srcRect, dstRect, paint)
 
             val pixels = pixelBufferThreadLocal.get() ?: IntArray(IMAGE_PIXEL_COUNT)
-            croppedBitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+            targetBitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
 
             val nchw = FloatArray(3 * IMAGE_PIXEL_COUNT)
             val gOffset = IMAGE_PIXEL_COUNT
@@ -141,13 +188,22 @@ class LocalVisionLanguageEngine(
 
             nchw
         } finally {
-            if (croppedBitmap != null && croppedBitmap !== scaledBitmap && croppedBitmap !== decodedBitmap) {
-                croppedBitmap.recycle()
-            }
-            if (scaledBitmap != null && scaledBitmap !== decodedBitmap) {
-                scaledBitmap.recycle()
-            }
             decodedBitmap.recycle()
+        }
+    }
+
+    private fun decodeBitmap(
+        filePath: String?,
+        uri: Uri,
+        openStream: (Uri) -> InputStream?,
+        options: BitmapFactory.Options
+    ): Bitmap? {
+        return if (filePath != null) {
+            BitmapFactory.decodeFile(filePath, options)
+        } else {
+            openStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, options)
+            }
         }
     }
 
@@ -163,18 +219,24 @@ class LocalVisionLanguageEngine(
         return encodePreprocessedBatchInternal(batchPixels)
     }
 
+    @Synchronized
     private fun encodePreprocessedBatchInternal(batchPixels: List<FloatArray>): List<FloatArray> {
         val batchSize = batchPixels.size
         val floatCount = batchSize * 3 * IMAGE_PIXEL_COUNT
-        val floatBuffer: FloatBuffer = ByteBuffer
-            .allocateDirect(floatCount * Float.SIZE_BYTES)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
+        var floatBuffer = visionFloatBufferThreadLocal.get()
+        if (floatBuffer == null || floatBuffer.capacity() < floatCount) {
+            floatBuffer = ByteBuffer
+                .allocateDirect(floatCount * Float.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+            visionFloatBufferThreadLocal.set(floatBuffer)
+        }
 
+        floatBuffer.clear()
         for (pixels in batchPixels) {
             floatBuffer.put(pixels)
         }
-        floatBuffer.rewind()
+        floatBuffer.flip()
 
         val shape = longArrayOf(batchSize.toLong(), 3L, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
         return OnnxTensor.createTensor(env, floatBuffer, shape).use { inputTensor ->
@@ -196,16 +258,23 @@ class LocalVisionLanguageEngine(
         return encodeTextsBatchInternal(texts)
     }
 
+    @Synchronized
     private fun encodeTextsBatchInternal(texts: List<String>): List<FloatArray> {
         val batchSize = texts.size
         val tokenBatches = tokenizer.encodeBatch(texts, TEXT_CONTEXT_LENGTH)
-        val longBuffer: LongBuffer = ByteBuffer
-            .allocateDirect(batchSize * TEXT_CONTEXT_LENGTH * Long.SIZE_BYTES)
-            .order(ByteOrder.nativeOrder())
-            .asLongBuffer()
+        val longCount = batchSize * TEXT_CONTEXT_LENGTH
+        var longBuffer = textLongBufferThreadLocal.get()
+        if (longBuffer == null || longBuffer.capacity() < longCount) {
+            longBuffer = ByteBuffer
+                .allocateDirect(longCount * Long.SIZE_BYTES)
+                .order(ByteOrder.nativeOrder())
+                .asLongBuffer()
+            textLongBufferThreadLocal.set(longBuffer)
+        }
 
+        longBuffer.clear()
         longBuffer.put(tokenBatches)
-        longBuffer.rewind()
+        longBuffer.flip()
 
         val shape = longArrayOf(batchSize.toLong(), TEXT_CONTEXT_LENGTH.toLong())
         return OnnxTensor.createTensor(env, longBuffer, shape).use { inputTensor ->
@@ -218,7 +287,8 @@ class LocalVisionLanguageEngine(
     override fun close() {
         runCatching { visionSession.close() }
         runCatching { textSession.close() }
-        runCatching { sessionOptions.close() }
+        runCatching { visionSessionOptions.close() }
+        runCatching { textSessionOptions.close() }
     }
 
     private fun extractAndNormalizeEmbeddings(
@@ -248,15 +318,45 @@ class LocalVisionLanguageEngine(
     }
 
     private fun l2NormalizeInPlace(vec: FloatArray) {
-        var sumSq = 0f
-        for (v in vec) {
-            sumSq += v * v
+        val len = vec.size
+        var sum0 = 0f
+        var sum1 = 0f
+        var sum2 = 0f
+        var sum3 = 0f
+        var i = 0
+        val limit = len - 3
+        while (i < limit) {
+            val v0 = vec[i]
+            val v1 = vec[i + 1]
+            val v2 = vec[i + 2]
+            val v3 = vec[i + 3]
+            sum0 += v0 * v0
+            sum1 += v1 * v1
+            sum2 += v2 * v2
+            sum3 += v3 * v3
+            i += 4
         }
+        var sumSq = sum0 + sum1 + sum2 + sum3
+        while (i < len) {
+            val v = vec[i]
+            sumSq += v * v
+            i++
+        }
+
         val norm = sqrt(sumSq)
         if (norm > 1e-12f) {
             val invNorm = 1f / norm
-            for (i in vec.indices) {
-                vec[i] *= invNorm
+            var j = 0
+            while (j < limit) {
+                vec[j] *= invNorm
+                vec[j + 1] *= invNorm
+                vec[j + 2] *= invNorm
+                vec[j + 3] *= invNorm
+                j += 4
+            }
+            while (j < len) {
+                vec[j] *= invNorm
+                j++
             }
         }
     }
@@ -281,5 +381,6 @@ class LocalVisionLanguageEngine(
         const val INPUT_SIZE = 256
         const val IMAGE_PIXEL_COUNT = INPUT_SIZE * INPUT_SIZE
         const val TEXT_CONTEXT_LENGTH = 77
+        const val DEFAULT_VISION_BATCH_SIZE = 8
     }
 }

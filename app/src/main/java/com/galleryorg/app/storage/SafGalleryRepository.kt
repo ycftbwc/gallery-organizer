@@ -15,6 +15,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
 
 data class StorageVolumeRoot(
     val label: String,
@@ -35,6 +36,11 @@ data class CopyResult(
 )
 
 class SafGalleryRepository(private val context: Context) {
+
+    private val categoryLocks = ConcurrentHashMap<String, Any>()
+    private val copyBufferThreadLocal = ThreadLocal.withInitial { ByteArray(COPY_BUFFER_SIZE) }
+
+    private fun lockForCategory(categoryName: String): Any = categoryLocks.getOrPut(categoryName) { Any() }
 
     fun getDirectoryDisplayName(treeUri: Uri): String {
         if (treeUri.scheme == "file") {
@@ -275,7 +281,9 @@ class SafGalleryRepository(private val context: Context) {
         outputTreeUri: Uri,
         categoryName: String,
         photo: GalleryPhoto,
-        dirCache: MutableMap<String, Pair<DocumentFile, Boolean>>? = null
+        dirCache: MutableMap<String, Pair<DocumentFile, Boolean>>? = null,
+        filenameCache: MutableMap<String, MutableSet<String>>? = null,
+        deferMediaScan: Boolean = false
     ): Result<CopyResult> {
         if (outputTreeUri.scheme == "file") {
             val directRoot = outputTreeUri.path?.let { File(it) }
@@ -283,13 +291,13 @@ class SafGalleryRepository(private val context: Context) {
             if (!directRoot.exists() || !directRoot.isDirectory) {
                 return Result.failure(IllegalStateException("Output directory does not exist or is not a folder"))
             }
-            return copyPhotoDirectFile(directRoot, categoryName, photo)
+            return copyPhotoDirectFile(directRoot, categoryName, photo, filenameCache, deferMediaScan)
         }
 
         if (hasAllFilesAccess()) {
             val directRoot = resolveDirectoryFile(outputTreeUri)
             if (directRoot != null && directRoot.exists() && directRoot.isDirectory) {
-                val directResult = copyPhotoDirectFile(directRoot, categoryName, photo)
+                val directResult = copyPhotoDirectFile(directRoot, categoryName, photo, filenameCache, deferMediaScan)
                 if (directResult.isSuccess) {
                     return directResult
                 }
@@ -302,23 +310,25 @@ class SafGalleryRepository(private val context: Context) {
             return Result.failure(IllegalStateException("Output directory does not exist or is not a folder"))
         }
 
-        val cached = dirCache?.get(categoryName)
-        val (targetDir, createdFolderUri) = if (cached != null) {
-            cached.first to (if (cached.second) cached.first.uri else null)
-        } else {
-            val existingDir = outputRoot.findFile(categoryName)?.takeIf { it.isDirectory }
-            if (existingDir != null) {
-                dirCache?.put(categoryName, existingDir to false)
-                existingDir to null
+        val (targetDir, createdFolderUri, finalFileName) = synchronized(lockForCategory(categoryName)) {
+            val cached = dirCache?.get(categoryName)
+            val (dir, createdUri) = if (cached != null) {
+                cached.first to (if (cached.second) cached.first.uri else null)
             } else {
-                val createdResult = createDirectoryWithDiagnostics(outputRoot, categoryName)
-                val created = createdResult.getOrElse { return Result.failure(it) }
-                dirCache?.put(categoryName, created to true)
-                created to created.uri
+                val existingDir = outputRoot.findFile(categoryName)?.takeIf { it.isDirectory }
+                if (existingDir != null) {
+                    dirCache?.put(categoryName, existingDir to false)
+                    existingDir to null
+                } else {
+                    val createdResult = createDirectoryWithDiagnostics(outputRoot, categoryName)
+                    val created = createdResult.getOrElse { return Result.failure(it) }
+                    dirCache?.put(categoryName, created to true)
+                    created to created.uri
+                }
             }
+            val resolvedName = resolveUniqueFileName(dir, categoryName, photo.displayName, filenameCache)
+            Triple(dir, createdUri, resolvedName)
         }
-
-        val finalFileName = resolveUniqueFileName(targetDir, photo.displayName)
         val normalizedMime = photo.mimeType
             .takeIf { it.isNotBlank() && !it.equals("image/*", ignoreCase = true) && !it.equals("image/jpg", ignoreCase = true) }
             ?: inferMimeType(finalFileName)
@@ -340,7 +350,7 @@ class SafGalleryRepository(private val context: Context) {
                         return Result.failure(IllegalStateException("Cannot write destination photo '$finalFileName'"))
                     }
                 output.use { outStream ->
-                    val buffer = ByteArray(COPY_BUFFER_SIZE)
+                    val buffer = copyBufferThreadLocal.get()!!
                     while (true) {
                         val read = inStream.read(buffer)
                         if (read == -1) break
@@ -363,6 +373,13 @@ class SafGalleryRepository(private val context: Context) {
         } catch (e: SecurityException) {
             runCatching { targetFile.delete() }
             Result.failure(e)
+        }
+    }
+
+    fun scanNewFiles(paths: List<String>) {
+        if (paths.isEmpty()) return
+        runCatching {
+            MediaScannerConnection.scanFile(context, paths.toTypedArray(), null, null)
         }
     }
 
@@ -435,40 +452,79 @@ class SafGalleryRepository(private val context: Context) {
     private fun copyPhotoDirectFile(
         outputRootDir: File,
         categoryName: String,
-        photo: GalleryPhoto
+        photo: GalleryPhoto,
+        filenameCache: MutableMap<String, MutableSet<String>>? = null,
+        deferMediaScan: Boolean = false
     ): Result<CopyResult> {
         return try {
             val targetDir = File(outputRootDir, categoryName)
-            val createdFolder = !targetDir.exists()
-            if (createdFolder && !targetDir.mkdirs() && !targetDir.isDirectory) {
-                return Result.failure(IllegalStateException("mkdirs failed for ${targetDir.absolutePath}"))
+            val (createdFolder, targetFile) = synchronized(lockForCategory(categoryName)) {
+                val created = !targetDir.exists()
+                if (created && !targetDir.mkdirs() && !targetDir.isDirectory) {
+                    return Result.failure(IllegalStateException("mkdirs failed for ${targetDir.absolutePath}"))
+                }
+                val finalFileName = resolveUniqueDirectFileName(targetDir, categoryName, photo.displayName, filenameCache)
+                val file = File(targetDir, finalFileName)
+                if (filenameCache == null) {
+                    runCatching { file.createNewFile() }
+                }
+                created to file
             }
 
-            val finalFileName = resolveUniqueDirectFileName(targetDir, photo.displayName)
-            val targetFile = File(targetDir, finalFileName)
-            val input: InputStream = if (photo.uri.scheme == "file") {
+            if (photo.uri.scheme == "file") {
                 val srcPath = photo.uri.path
                     ?: return Result.failure(IllegalStateException("Invalid source file path"))
-                FileInputStream(File(srcPath))
-            } else {
-                context.contentResolver.openInputStream(photo.uri)
-                    ?: return Result.failure(IllegalStateException("Cannot read source photo '${photo.displayName}'"))
-            }
-
-            input.use { inStream ->
-                FileOutputStream(targetFile).use { outStream ->
-                    val buffer = ByteArray(COPY_BUFFER_SIZE)
-                    while (true) {
-                        val read = inStream.read(buffer)
-                        if (read == -1) break
-                        outStream.write(buffer, 0, read)
+                val srcFile = File(srcPath)
+                var transferred = false
+                try {
+                    FileInputStream(srcFile).channel.use { inChannel ->
+                        FileOutputStream(targetFile).channel.use { outChannel ->
+                            val count = inChannel.size()
+                            var pos = 0L
+                            while (pos < count) {
+                                val written = inChannel.transferTo(pos, count - pos, outChannel)
+                                if (written <= 0L) break
+                                pos += written
+                            }
+                        }
                     }
-                    outStream.flush()
+                    transferred = true
+                } catch (_: Exception) {
+                    // Fall back to buffered stream copy if transferTo throws
+                }
+                if (!transferred) {
+                    FileInputStream(srcFile).use { inStream ->
+                        FileOutputStream(targetFile).use { outStream ->
+                            val buffer = copyBufferThreadLocal.get()!!
+                            while (true) {
+                                val read = inStream.read(buffer)
+                                if (read == -1) break
+                                outStream.write(buffer, 0, read)
+                            }
+                            outStream.flush()
+                        }
+                    }
+                }
+            } else {
+                val input = context.contentResolver.openInputStream(photo.uri)
+                    ?: return Result.failure(IllegalStateException("Cannot read source photo '${photo.displayName}'"))
+                input.use { inStream ->
+                    FileOutputStream(targetFile).use { outStream ->
+                        val buffer = copyBufferThreadLocal.get()!!
+                        while (true) {
+                            val read = inStream.read(buffer)
+                            if (read == -1) break
+                            outStream.write(buffer, 0, read)
+                        }
+                        outStream.flush()
+                    }
                 }
             }
 
-            runCatching {
-                MediaScannerConnection.scanFile(context, arrayOf(targetFile.absolutePath), null, null)
+            if (!deferMediaScan) {
+                runCatching {
+                    MediaScannerConnection.scanFile(context, arrayOf(targetFile.absolutePath), null, null)
+                }
             }
 
             Result.success(
@@ -483,9 +539,24 @@ class SafGalleryRepository(private val context: Context) {
         }
     }
 
-    private fun resolveUniqueDirectFileName(targetDir: File, originalName: String): String {
-        val existingNames = targetDir.list()?.toHashSet().orEmpty()
-        if (originalName !in existingNames) return originalName
+    private fun resolveUniqueDirectFileName(
+        targetDir: File,
+        categoryName: String,
+        originalName: String,
+        filenameCache: MutableMap<String, MutableSet<String>>?
+    ): String {
+        val cachedSet = filenameCache?.getOrPut(categoryName) {
+            ConcurrentHashMap.newKeySet()
+        }
+        fun isAvailable(candidate: String): Boolean {
+            if (cachedSet != null && candidate in cachedSet) return false
+            return !File(targetDir, candidate).exists()
+        }
+
+        if (isAvailable(originalName)) {
+            cachedSet?.add(originalName)
+            return originalName
+        }
 
         val dotIndex = originalName.lastIndexOf('.')
         val baseName = if (dotIndex > 0) originalName.substring(0, dotIndex) else originalName
@@ -494,7 +565,10 @@ class SafGalleryRepository(private val context: Context) {
         var counter = 1
         while (true) {
             val candidate = "$baseName ($counter)$extension"
-            if (candidate !in existingNames) return candidate
+            if (isAvailable(candidate)) {
+                cachedSet?.add(candidate)
+                return candidate
+            }
             counter++
         }
     }
@@ -616,12 +690,23 @@ class SafGalleryRepository(private val context: Context) {
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
 
-    private fun resolveUniqueFileName(targetDir: DocumentFile, originalName: String): String {
-        val existingNames = targetDir.listFiles()
-            .mapNotNull { it.name }
-            .toHashSet()
+    private fun resolveUniqueFileName(
+        targetDir: DocumentFile,
+        categoryName: String,
+        originalName: String,
+        filenameCache: MutableMap<String, MutableSet<String>>?
+    ): String {
+        val existingNames = if (filenameCache != null) {
+            filenameCache.getOrPut(categoryName) {
+                targetDir.listFiles().mapNotNullTo(ConcurrentHashMap.newKeySet()) { it.name }
+            }
+        } else {
+            targetDir.listFiles()
+                .mapNotNullTo(HashSet()) { it.name }
+        }
 
         if (originalName !in existingNames) {
+            existingNames.add(originalName)
             return originalName
         }
 
@@ -633,6 +718,7 @@ class SafGalleryRepository(private val context: Context) {
         while (true) {
             val candidate = "$baseName ($counter)$extension"
             if (candidate !in existingNames) {
+                existingNames.add(candidate)
                 return candidate
             }
             counter++
@@ -641,7 +727,7 @@ class SafGalleryRepository(private val context: Context) {
 
     private companion object {
         const val TAG = "SafGalleryRepository"
-        const val COPY_BUFFER_SIZE = 64 * 1024
+        const val COPY_BUFFER_SIZE = 256 * 1024
         val SUPPORTED_IMAGE_EXTENSIONS = setOf(
             "jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif"
         )

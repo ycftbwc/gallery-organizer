@@ -1,5 +1,6 @@
 package com.galleryorg.app.ui
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -130,6 +131,19 @@ fun GalleryOrganizerScreen(
         if (uri != null) {
             viewModel.setOutputDirectory(uri)
         }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.refreshStoragePermission()
+        viewModel.startOrganizing()
+    }
+
+    val enableNotifOnlyLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.refreshStoragePermission()
     }
 
     var directPickerTarget by remember { mutableStateOf<FolderPickerTarget?>(null) }
@@ -272,6 +286,26 @@ fun GalleryOrganizerScreen(
                         )
                     }
 
+                    BackgroundExecutionCard(
+                        hasNotificationPermission = uiState.hasNotificationPermission,
+                        isIgnoringBatteryOptimizations = uiState.isIgnoringBatteryOptimizations,
+                        onRequestNotifications = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                enableNotifOnlyLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        },
+                        onRequestUnrestrictedBattery = {
+                            val pkgUri = Uri.parse("package:${context.packageName}")
+                            val reqIntent = Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                pkgUri
+                            )
+                            val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                            runCatching { context.startActivity(reqIntent) }
+                                .onFailure { runCatching { context.startActivity(fallbackIntent) } }
+                        }
+                    )
+
                     CategorizationModeCard(
                         mode = uiState.mode,
                         userCriteria = uiState.userCriteria,
@@ -280,7 +314,15 @@ fun GalleryOrganizerScreen(
                     )
 
                     Button(
-                        onClick = viewModel::startOrganizing,
+                        onClick = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !uiState.hasNotificationPermission
+                            ) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                viewModel.startOrganizing()
+                            }
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(52.dp)
@@ -642,6 +684,83 @@ private fun StorageAccessCard(
 }
 
 @Composable
+private fun BackgroundExecutionCard(
+    hasNotificationPermission: Boolean,
+    isIgnoringBatteryOptimizations: Boolean,
+    onRequestNotifications: () -> Unit,
+    onRequestUnrestrictedBattery: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Background & Notifications",
+                style = MaterialTheme.typography.titleSmall
+            )
+            Text(
+                text = "Organizing runs in a foreground service with live notification progress so you can leave the app.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (hasNotificationPermission) "Notifications: Enabled" else "Notifications: Needed for progress bar",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasNotificationPermission) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!hasNotificationPermission) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(onClick = onRequestNotifications) {
+                            Text("Allow")
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (isIgnoringBatteryOptimizations) {
+                        "Battery: Unrestricted (anti-kill active)"
+                    } else {
+                        "Battery: Optimized (may pause on some phones)"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isIgnoringBatteryOptimizations) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(onClick = onRequestUnrestrictedBattery) {
+                    Text(if (isIgnoringBatteryOptimizations) "Configured" else "Unrestrict")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CategorizationModeCard(
     mode: CategorizationMode,
     userCriteria: String,
@@ -783,6 +902,19 @@ private fun ProcessingCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Running in background — you can leave the app or lock your screen and track progress in notifications.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
 
             if (progress.logs.isNotEmpty()) {
                 LogPanel(title = "Activity & Error Log", logs = progress.logs)

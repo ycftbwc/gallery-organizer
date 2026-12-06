@@ -1,23 +1,24 @@
 package com.galleryorg.app.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.galleryorg.app.data.AiEngineMode
 import com.galleryorg.app.data.CategorizationMode
-import com.galleryorg.app.data.GeminiApiClient
 import com.galleryorg.app.data.GeminiModels
-import com.galleryorg.app.data.ImageProcessor
 import com.galleryorg.app.data.OrganizerProgress
 import com.galleryorg.app.data.PreferencesStore
-import com.galleryorg.app.engine.OrganizerEngine
-import com.galleryorg.app.local.LocalModelManager
-import com.galleryorg.app.storage.SafGalleryRepository
+import com.galleryorg.app.service.OrganizerForegroundService
+import com.galleryorg.app.service.OrganizerSessionManager
 import com.galleryorg.app.storage.StorageVolumeRoot
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,22 +42,20 @@ data class OrganizerUiState(
     val userCriteria: String = "",
     val batchSize: Int = 10,
     val hasAllFilesAccess: Boolean = false,
+    val hasNotificationPermission: Boolean = true,
+    val isIgnoringBatteryOptimizations: Boolean = false,
     val progress: OrganizerProgress = OrganizerProgress.Idle
 )
 
 class OrganizerViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = PreferencesStore(application)
-    private val repository = SafGalleryRepository(application)
-    private val imageProcessor = ImageProcessor(application.contentResolver)
-    private val geminiApiClient = GeminiApiClient()
-    private val localModelManager = LocalModelManager(application)
-    private val engine = OrganizerEngine(repository, imageProcessor, geminiApiClient, localModelManager)
+    private val sessionManager = OrganizerSessionManager.getInstance(application)
+    private val repository = sessionManager.repository
+    private val localModelManager = sessionManager.localModelManager
 
     private val _uiState = MutableStateFlow(OrganizerUiState())
     val uiState: StateFlow<OrganizerUiState> = _uiState.asStateFlow()
-
-    private var organizeJob: Job? = null
 
     init {
         val savedApiKey = prefs.getApiKey() ?: ""
@@ -84,8 +83,34 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
             outputTreeUri = savedOutputUri,
             outputDirLabel = outputLabel,
             batchSize = savedBatchSize,
-            hasAllFilesAccess = repository.hasAllFilesAccess()
+            hasAllFilesAccess = repository.hasAllFilesAccess(),
+            hasNotificationPermission = checkNotificationPermission(),
+            isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations(),
+            progress = sessionManager.progress.value
         )
+
+        viewModelScope.launch {
+            sessionManager.progress.collect { nextProgress ->
+                _uiState.update { it.copy(progress = nextProgress) }
+                if (nextProgress is OrganizerProgress.ReadyForReview || nextProgress is OrganizerProgress.Error) {
+                    refreshLocalModelState()
+                }
+            }
+        }
+    }
+
+    private fun checkNotificationPermission(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                getApplication(),
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun checkIgnoringBatteryOptimizations(): Boolean {
+        val pm = getApplication<Application>().getSystemService(Context.POWER_SERVICE) as? PowerManager
+            ?: return false
+        return pm.isIgnoringBatteryOptimizations(getApplication<Application>().packageName)
     }
 
     fun updateEngineMode(mode: AiEngineMode) {
@@ -152,7 +177,13 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun refreshStoragePermission() {
-        _uiState.update { it.copy(hasAllFilesAccess = repository.hasAllFilesAccess()) }
+        _uiState.update {
+            it.copy(
+                hasAllFilesAccess = repository.hasAllFilesAccess(),
+                hasNotificationPermission = checkNotificationPermission(),
+                isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations()
+            )
+        }
     }
 
     fun getStorageRoots(): List<StorageVolumeRoot> = repository.getStorageRoots()
@@ -253,134 +284,61 @@ class OrganizerViewModel(application: Application) : AndroidViewModel(applicatio
     fun startOrganizing() {
         val state = _uiState.value
         if (state.engineMode == AiEngineMode.CLOUD_GEMINI && state.apiKey.isBlank()) {
-            _uiState.update { it.copy(progress = OrganizerProgress.Error("Please enter your Gemini API key.")) }
+            sessionManager.setError("Please enter your Gemini API key.")
             return
         }
         val inputUriStr = state.inputTreeUri
         val outputUriStr = state.outputTreeUri
         if (inputUriStr.isNullOrBlank() || outputUriStr.isNullOrBlank()) {
-            _uiState.update {
-                it.copy(progress = OrganizerProgress.Error("Please select both Input and Organized Photos directories."))
-            }
+            sessionManager.setError("Please select both Input and Organized Photos directories.")
             return
         }
         if (inputUriStr == outputUriStr) {
-            _uiState.update {
-                it.copy(progress = OrganizerProgress.Error("Input and Output directories must be different."))
-            }
+            sessionManager.setError("Input and Output directories must be different.")
             return
         }
         if (state.mode == CategorizationMode.CUSTOM && state.userCriteria.isBlank()) {
-            _uiState.update {
-                it.copy(progress = OrganizerProgress.Error("Please enter custom categorization rules."))
-            }
+            sessionManager.setError("Please enter custom categorization rules.")
             return
         }
 
-        organizeJob?.cancel()
-        organizeJob = viewModelScope.launch {
-            try {
-                val flow = if (state.engineMode == AiEngineMode.LOCAL_FAST) {
-                    engine.organizeLocalFast(
-                        inputTreeUri = Uri.parse(inputUriStr),
-                        outputTreeUri = Uri.parse(outputUriStr),
-                        mode = state.mode,
-                        userCriteria = state.userCriteria.trim()
-                    )
-                } else {
-                    engine.organize(
-                        apiKey = state.apiKey.trim(),
-                        preferredModel = state.selectedModel,
-                        inputTreeUri = Uri.parse(inputUriStr),
-                        outputTreeUri = Uri.parse(outputUriStr),
-                        mode = state.mode,
-                        userCriteria = state.userCriteria.trim(),
-                        batchSize = state.batchSize
-                    )
-                }
-                flow.collect { progress ->
-                    _uiState.update { it.copy(progress = progress) }
-                    if (progress is OrganizerProgress.ReadyForReview || progress is OrganizerProgress.Error) {
-                        refreshLocalModelState()
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(progress = OrganizerProgress.Error(e.message ?: "An unexpected error occurred."))
-                }
-            }
+        val appContext = getApplication<Application>()
+        if (state.engineMode == AiEngineMode.LOCAL_FAST) {
+            OrganizerForegroundService.startLocalFast(
+                context = appContext,
+                inputTreeUri = Uri.parse(inputUriStr),
+                outputTreeUri = Uri.parse(outputUriStr),
+                mode = state.mode,
+                userCriteria = state.userCriteria.trim()
+            )
+        } else {
+            OrganizerForegroundService.startCloudGemini(
+                context = appContext,
+                apiKey = state.apiKey.trim(),
+                preferredModel = state.selectedModel,
+                inputTreeUri = Uri.parse(inputUriStr),
+                outputTreeUri = Uri.parse(outputUriStr),
+                mode = state.mode,
+                userCriteria = state.userCriteria.trim(),
+                batchSize = state.batchSize
+            )
         }
     }
 
     fun cancelOrganizing() {
-        organizeJob?.cancel()
-        organizeJob = null
-        _uiState.update { it.copy(progress = OrganizerProgress.Idle) }
+        OrganizerForegroundService.cancel(getApplication())
+        sessionManager.cancel()
     }
 
     fun acceptOrganization() {
-        val current = _uiState.value.progress
-        if (current !is OrganizerProgress.ReadyForReview) return
-
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(progress = OrganizerProgress.Finalizing("Deleting original files..."))
-            }
-            try {
-                val deletedCount = engine.acceptAndDeleteOriginals(current.summary)
-                _uiState.update {
-                    it.copy(
-                        progress = OrganizerProgress.Completed(
-                            message = "Organization accepted! Original photos removed.",
-                            deletedCount = deletedCount
-                        )
-                    )
-                }
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        progress = OrganizerProgress.Error(
-                            e.message ?: "Failed to delete original files."
-                        )
-                    )
-                }
-            }
-        }
+        sessionManager.acceptOrganization()
     }
 
     fun rejectOrganization() {
-        val current = _uiState.value.progress
-        if (current !is OrganizerProgress.ReadyForReview) return
-
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(progress = OrganizerProgress.Finalizing("Removing organized copies..."))
-            }
-            try {
-                val deletedCount = engine.rejectAndCleanupOrganized(current.summary)
-                _uiState.update {
-                    it.copy(
-                        progress = OrganizerProgress.Completed(
-                            message = "Organization rejected. Organized copies removed; originals untouched.",
-                            deletedCount = deletedCount
-                        )
-                    )
-                }
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        progress = OrganizerProgress.Error(
-                            e.message ?: "Failed to remove organized copies."
-                        )
-                    )
-                }
-            }
-        }
+        sessionManager.rejectOrganization()
     }
 
     fun resetToIdle() {
-        _uiState.update { it.copy(progress = OrganizerProgress.Idle) }
+        sessionManager.resetToIdle()
     }
 }
